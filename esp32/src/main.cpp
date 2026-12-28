@@ -15,17 +15,34 @@ const int SERWO_PIN = 27;
 const int KAT_MAX = 45;          // na start 45, w obudowie najwyzej 75
 const int KROK = 15;
 const int KIERUNEK = -1;         // zmien na 1, jesli minus nie jest w lewo
+const uint32_t MS_NA_STOPIEN = 40;  // predkosc obrotu: wiecej = wolniej
 const uint32_t USPOKOJENIE_MS = 400;
 const uint32_t POMIAR_MS = 700;
 
 Servo serwo;
 uint8_t ramka[23];
 int kat = -KAT_MAX;
+int pozycja = 0;                 // gdzie serwo jest teraz
 int kierunekSkanu = 1;
 
-void ustawSerwo(int k) {
+void ustawSerwo(float k) {
+  k = constrain(k, (float)-KAT_MAX, (float)KAT_MAX);
+  serwo.writeMicroseconds(1450 + KIERUNEK * k * 1900 / 180);  // 1450 us = srodek zakresu 500-2400
+}
+
+// Plynny ruch: serwo powoli rusza, przyspiesza i lagodnie hamuje.
+void jedzDo(int k) {
   k = constrain(k, -KAT_MAX, KAT_MAX);
-  serwo.write(90 + KIERUNEK * k);
+  int droga = k - pozycja;
+  uint32_t czas = abs(droga) * MS_NA_STOPIEN;
+  uint32_t start = millis();
+  while (millis() - start < czas) {
+    float t = (float)(millis() - start) / czas;            // od 0 do 1
+    ustawSerwo(pozycja + droga * t * t * (3 - 2 * t));
+    delay(10);
+  }
+  ustawSerwo(k);
+  pozycja = k;
 }
 
 // Zwraca true, gdy z radaru przyszla cala poprawna ramka.
@@ -79,13 +96,14 @@ void setup() {
   Serial2.begin(RADAR_BAUD, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
   serwo.setPeriodHertz(50);
   serwo.attach(SERWO_PIN, 500, 2400);
+  serwo.setTimerWidth(16);       // dokladniejszy sygnal; musi byc po attach()
   ustawSerwo(0);                 // srodek: teraz mozna zalozyc orczyk
   Serial.println("# start, serwo na srodku");
   delay(3000);
 }
 
 void loop() {
-  ustawSerwo(kat);
+  jedzDo(kat);
   delay(USPOKOJENIE_MS);
   if (TYLKO_SERWO) {
     Serial.printf("# kat=%d\n", kat);
