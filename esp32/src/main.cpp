@@ -6,6 +6,7 @@
 #include <ESP32Servo.h>
 
 const bool TYLKO_SERWO = false;  // true = test samego serwa, false = serwo + radar
+const bool RADAR_STOI = false;    // true = bez serwa, szybkie pomiary na wprost, false = z serwem
 
 const int RADAR_RX_PIN = 25;     // tu wchodzi D2 radaru
 const int RADAR_TX_PIN = 26;     // stad do D3 radaru
@@ -18,6 +19,7 @@ const int KIERUNEK = -1;         // zmien na 1, jesli minus nie jest w lewo
 const uint32_t MS_NA_STOPIEN = 40;  // predkosc obrotu: wiecej = wolniej
 const uint32_t USPOKOJENIE_MS = 400;
 const uint32_t POMIAR_MS = 700;
+const uint32_t SZYBKI_POMIAR_MS = 200;  // gdy radar stoi: 5 wynikow na sekunde
 
 Servo serwo;
 uint8_t ramka[23];
@@ -71,12 +73,12 @@ void wypiszJson(int k, bool wykryto, int cm) {
   Serial.printf(", \"wykryto\": %s}\n", wykryto ? "true" : "false");
 }
 
-void zmierz(int k) {
-  wyczyscRadar();                // stare ramki z czasu obrotu sie nie licza
+void zmierz(int k, uint32_t czas) {
+  if (!RADAR_STOI) wyczyscRadar();  // stare ramki z czasu obrotu sie nie licza
   bool byloCokolwiek = false;
   int stan = 0, cm = 0;
   uint32_t start = millis();
-  while (millis() - start < POMIAR_MS) {
+  while (millis() - start < czas) {
     if (czytajRamke()) {         // zostaje ostatnia, najswiezsza ramka
       byloCokolwiek = true;
       stan = ramka[8];           // 0 = nic, 1 = ruch, 2 = nieruchomy, 3 = oba
@@ -94,6 +96,10 @@ void zmierz(int k) {
 void setup() {
   Serial.begin(115200);
   Serial2.begin(RADAR_BAUD, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
+  if (RADAR_STOI) {
+    Serial.println("# start, radar stoi, serwo wylaczone");
+    return;
+  }
   serwo.setPeriodHertz(50);
   serwo.attach(SERWO_PIN, 500, 2400);
   serwo.setTimerWidth(16);       // dokladniejszy sygnal; musi byc po attach()
@@ -103,13 +109,17 @@ void setup() {
 }
 
 void loop() {
+  if (RADAR_STOI) {
+    zmierz(0, SZYBKI_POMIAR_MS);
+    return;
+  }
   jedzDo(kat);
   delay(USPOKOJENIE_MS);
   if (TYLKO_SERWO) {
     Serial.printf("# kat=%d\n", kat);
     delay(POMIAR_MS);
   } else {
-    zmierz(kat);
+    zmierz(kat, POMIAR_MS);
   }
   if (kat + kierunekSkanu * KROK > KAT_MAX || kat + kierunekSkanu * KROK < -KAT_MAX) {
     kierunekSkanu = -kierunekSkanu;
