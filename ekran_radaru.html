@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekran radaru</title>
+<!-- Czyta z ESP32 przez USB (Web Serial, Chrome lub Edge) linie JSON:
+     {"t_ms": 5123, "zrodlo": "radar", "kat": -45.0, "odleglosc_cm": 120, "wykryto": true}
+     Linie zaczynajace sie od # to komunikaty dla czlowieka. -->
+<style>
+  :root { --tlo: #101411; --panel: #171d19; --linia: #2c3a31; --zielony: #4be36b; --czerwony: #ff5148; --tekst: #e3ede6; --cichy: #93a599; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--tlo); color: var(--tekst); font: 16px/1.45 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 14px 20px; border-bottom: 1px solid var(--linia); }
+  h1 { font-size: 20px; margin: 0; }
+  #stan { color: var(--cichy); flex: 1 1 220px; }
+  #stan.blad { color: var(--czerwony); }
+  button, select { font: inherit; color: var(--tekst); background: var(--panel); border: 1px solid var(--linia); border-radius: 6px; padding: 7px 14px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--zielony); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--zielony); outline-offset: 2px; }
+  #polacz { background: var(--zielony); border-color: var(--zielony); color: #08210e; font-weight: 600; }
+  #demoInfo { background: #5a4300; color: #ffe9ad; padding: 8px 20px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 20px; padding: 20px; max-width: 1500px; margin: 0 auto; }
+  canvas { display: block; width: 100%; }
+  .odczyt { border-bottom: 1px solid var(--linia); padding-bottom: 14px; margin-bottom: 14px; }
+  #odleglosc { font-size: 52px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  #opis { color: var(--cichy); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 0; border-bottom: 1px solid var(--linia); }
+  th { color: var(--cichy); font-weight: 400; }
+  th:first-child, td:first-child { text-align: left; }
+  body.staly .kat { display: none; }
+  [hidden] { display: none !important; }
+  @media (max-width: 820px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px; } }
+</style>
+</head>
+<body class="staly">
+<header>
+  <h1>Ekran radaru</h1>
+  <span id="stan" role="status">Niepołączono</span>
+  <label>Widok
+    <select id="widok">
+      <option value="staly" selected>stały</option><option value="obrotowy">obrotowy</option>
+    </select>
+  </label>
+  <label>Zasięg
+    <select id="zasieg">
+      <option value="100">1 m</option><option value="200">2 m</option>
+      <option value="400">4 m</option><option value="600" selected>6 m</option>
+    </select>
+  </label>
+  <button id="demo">Demo</button>
+  <button id="polacz">Połącz z ESP32</button>
+</header>
+<div id="demoInfo" hidden>Demo: te odległości są zmyślone, nie pochodzą z radaru.</div>
+<main>
+  <canvas id="ekran" role="img" aria-label="Wykres odległości zmierzonej przez radar"></canvas>
+  <aside>
+    <div class="odczyt">
+      <div id="odleglosc">--</div>
+      <div id="opis">Czekam na pierwszy pomiar</div>
+    </div>
+    <table>
+      <thead><tr><th>Czas</th><th class="kat">Kąt</th><th>Odległość</th></tr></thead>
+      <tbody id="historia"></tbody>
+    </table>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $("ekran"), ctx = canvas.getContext("2d");
+const KROK = 15;               // tyle samo co KROK w main.cpp
+const GASNIE_MS = 22000;       // mniej wiecej jeden pelny przejazd tam i z powrotem
+const RUCH_MS = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 700;
+
+let pomiary = new Map();       // kat -> ostatni pomiar
+let promienie = new Map();     // stopien -> {cm, wykryto, t}
+let ostatnie = [];            // kilka ostatnich pomiarow, najnowszy na koncu
+let wiazka = 0, ruch = null, ostatni = 0, ostatniWiersz = -1e9, port = null, czytnik = null, demo = null;
+const auto = location.protocol === "http:";   // strona otwarta przez ekran_radaru.py
+
+function stan(tekst, blad = false) {
+  $("stan").textContent = tekst;
+  $("stan").className = blad ? "blad" : "";
+}
+
+function wyczysc() {
+  pomiary.clear(); promienie.clear(); ostatnie = []; ruch = null; ostatni = 0; ostatniWiersz = -1e9;
+  $("historia").replaceChildren();
+  $("odleglosc").textContent = "--";
+  $("opis").textContent = "Czekam na pierwszy pomiar";
+}
+
+const tekstCm = p => p.wykryto ? p.cm + " cm" : "nic";
+const tekstKat = k => (k > 0 ? "+" : "") + k + "°";
+const staly = () => $("widok").value === "staly";
+let recznyWidok = false;       // true, gdy widok wybrano z listy
+
+function zmienWidok(nazwa) {
+  $("widok").value = nazwa;
+  document.body.classList.toggle("staly", staly());
+  pokazOdczyt();
+}
+
+function pokazOdczyt() {
+  const p = ostatnie[ostatnie.length - 1];
+  if (!p) return;
+  $("odleglosc").textContent = p.wykryto ? p.cm + " cm" : "Nic";
+  const uwaga = !p.wykryto ? "Brak wykrycia" : p.cm < 75 ? "Bliżej niż 75 cm wynik jest niepewny" : "Wykryto";
+  $("opis").textContent = staly() ? uwaga : "Kąt serwa " + tekstKat(p.kat) + (p.wykryto ? "" : ", brak wykrycia");
+}
+
+function obsluzLinie(linia) {
+  linia = linia.trim();
+  if (!linia) return;
+  if (linia[0] === "#") { stan(linia.slice(1).trim(), linia.includes("brak danych")); return; }
+  let d;
+  try { d = JSON.parse(linia); } catch { return; }          // ucieta linia tuz po polaczeniu
+  if (!d || d.zrodlo !== "radar" || !Number.isFinite(d.kat)) return;
+  const p = { kat: d.kat, cm: d.odleglosc_cm, wykryto: d.wykryto === true && Number.isFinite(d.odleglosc_cm), t: performance.now() };
+  if (!recznyWidok && staly() && p.kat !== 0) zmienWidok("obrotowy");   // serwo sie rusza
+  ruch = { od: pomiary.size ? wiazka : p.kat, doKata: p.kat, start: p.t };
+  pomiary.set(p.kat, p);
+  ostatni = p.t;
+  if (port || auto) stan("Połączono z ESP32");
+  ostatnie.push(p);
+  if (ostatnie.length > 6) ostatnie.shift();
+  pokazOdczyt();
+  if (p.t - ostatniWiersz < 950) return;            // lista najwyzej raz na sekunde
+  ostatniWiersz = p.t;
+  const w = document.createElement("tr");
+  for (const t of [new Date().toLocaleTimeString("pl-PL"), tekstKat(p.kat), tekstCm(p)]) {
+    const td = document.createElement("td"); td.textContent = t; w.append(td);
+  }
+  w.children[1].className = "kat";
+  $("historia").prepend(w);
+  while ($("historia").children.length > 12) $("historia").lastChild.remove();
+}
+
+// Kazdy stopien dostaje wynik z najblizszego kata, na ktorym radar naprawde mierzyl.
+function zamaluj(a, b, t) {
+  for (let s = Math.ceil(Math.min(a, b)); s <= Math.max(a, b); s++) {
+    let naj = null;
+    for (const p of pomiary.values())
+      if (!naj || Math.abs(p.kat - s) < Math.abs(naj.kat - s)) naj = p;
+    if (naj && Math.abs(naj.kat - s) <= KROK / 2 + 0.5) promienie.set(s, { cm: naj.cm, wykryto: naj.wykryto, t });
+  }
+}
+
+// Radar stoi i widzi szeroko (+-60 stopni), wiec zna tylko odleglosc: stad luk zamiast punktu.
+function rysujStaly(cx, cy, R, maks) {
+  const od = -150 * Math.PI / 180, doo = -30 * Math.PI / 180;
+  const wycinek = (r1, r2, kolor) => {
+    ctx.fillStyle = kolor;
+    ctx.beginPath(); ctx.arc(cx, cy, r2, od, doo); ctx.arc(cx, cy, r1, doo, od, true); ctx.closePath(); ctx.fill();
+  };
+  const p = ostatnie[ostatnie.length - 1];
+  if (!p) { wycinek(0, R, "#1a2a1f"); return; }
+  const promien = q => Math.min(1, q.cm / maks) * R;
+  const r = p.wykryto ? promien(p) : R;
+  wycinek(0, r, "#1d7a33");
+  if (r < R) wycinek(r, R, "#4a1a18");
+  ostatnie.forEach((q, i) => {                     // starsze pomiary jako coraz bledsze luki
+    if (!q.wykryto) return;
+    const nowy = q === p;
+    ctx.globalAlpha = nowy ? 1 : 0.15 + 0.1 * i;
+    ctx.strokeStyle = "#ff5148"; ctx.lineWidth = nowy ? 6 : 2;
+    ctx.beginPath(); ctx.arc(cx, cy, promien(q), od, doo); ctx.stroke();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function rysuj(t) {
+  const W = canvas.clientWidth, H = W * 0.56, dpr = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    canvas.style.height = H + "px";
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const maks = +$("zasieg").value, maly = W < 560;
+  const cx = W / 2, cy = H - 26, R = Math.min(W / 2 - (maly ? 34 : 46), cy - 48);
+  const pkt = (kat, r) => [cx + r * Math.sin(kat * Math.PI / 180), cy - r * Math.cos(kat * Math.PI / 180)];
+  const kreska = (kat, r1, r2, kolor, grubosc) => {
+    ctx.strokeStyle = kolor; ctx.lineWidth = grubosc;
+    ctx.beginPath(); ctx.moveTo(...pkt(kat, r1)); ctx.lineTo(...pkt(kat, r2)); ctx.stroke();
+  };
+
+  if (ruch) {
+    const u = RUCH_MS ? Math.min(1, (t - ruch.start) / RUCH_MS) : 1;
+    const nowa = ruch.od + (ruch.doKata - ruch.od) * Math.max(0, u);
+    zamaluj(wiazka, nowa, t);
+    wiazka = nowa;
+    if (u >= 1) { zamaluj(wiazka, wiazka, t); ruch = null; }
+  }
+
+  // zielony = wolna droga, czerwony = od wykrytego obiektu dalej
+  const gr = Math.max(1.5, R * Math.PI / 180 * 0.62);
+  const obrotowy = !staly();
+  if (!obrotowy) rysujStaly(cx, cy, R, maks);
+  if (obrotowy) for (const [s, p] of promienie) {
+    ctx.globalAlpha = Math.max(0.16, 1 - (t - p.t) / GASNIE_MS);
+    const r = p.wykryto ? Math.min(1, p.cm / maks) * R : R;
+    kreska(s, 0, r, "#249c40", gr);
+    if (r < R) kreska(s, r, R, "#c9261f", gr);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.font = (maly ? 11 : 13) + 'px "Segoe UI", system-ui, sans-serif';
+  ctx.textBaseline = "middle";
+  for (let i = 1; i <= 4; i++) {
+    ctx.strokeStyle = "rgba(75,227,107,.55)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, R * i / 4, Math.PI, 0); ctx.stroke();
+    ctx.fillStyle = "#93a599"; ctx.textAlign = "center";
+    ctx.fillText((maks * i / 400).toLocaleString("pl-PL") + " m", cx + R * i / 4, cy + 14);
+  }
+  if (obrotowy) for (let k = -90; k <= 90; k += 30) kreska(k, 0, R, "rgba(75,227,107,.35)", 1);
+
+  // przy luku: kat, a pod nim ostatnia odleglosc z tego kata
+  const katy = new Set([-90, -60, -30, 0, 30, 60, 90, ...pomiary.keys()]);
+  if (obrotowy) for (const k of katy) {
+    const p = pomiary.get(k), [x, y] = pkt(k, R + (maly ? 15 : 24));
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#93a599";
+    if (Math.abs(k) !== 90) ctx.fillText(tekstKat(k), x, y - (p ? 8 : 0));
+    if (p) {
+      ctx.fillStyle = p.wykryto ? "#ff8a83" : "#4be36b";
+      ctx.save(); ctx.font = "600 " + ctx.font; ctx.fillText(tekstCm(p), x, y + 8); ctx.restore();
+    }
+  }
+  if (obrotowy && pomiary.size) kreska(wiazka, 0, R, "#a5ffb8", 3);
+
+  if (ostatni && t - ostatni > 5000 && (port || demo || auto)) stan("Brak nowych danych od " + Math.round((t - ostatni) / 1000) + " s", true);
+  requestAnimationFrame(rysuj);
+}
+
+async function polacz(p) {
+  stopDemo();
+  try {
+    await p.open({ baudRate: 115200 });
+  } catch {
+    stan("Port jest zajęty. Zamknij Serial Monitor i spróbuj ponownie.", true);
+    return;
+  }
+  port = p; wyczysc();
+  $("polacz").textContent = "Rozłącz";
+  stan("Połączono, czekam na dane");
+  let bufor = "", dekoder = new TextDecoder();
+  try {
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    czytnik = port.readable.getReader();
+    for (;;) {
+      const { value, done } = await czytnik.read();
+      if (done) break;
+      bufor += dekoder.decode(value, { stream: true });
+      const linie = bufor.split("\n");
+      bufor = linie.pop();
+      linie.forEach(obsluzLinie);
+    }
+    stan("Rozłączono");
+  } catch {
+    stan("Połączenie przerwane. Sprawdź kabel USB.", true);
+  }
+  try { czytnik.releaseLock(); } catch {}
+  try { await port.close(); } catch {}
+  port = czytnik = null;
+  $("polacz").textContent = "Połącz z ESP32";
+}
+
+$("polacz").onclick = async () => {
+  if (port) { czytnik?.cancel(); return; }
+  if (!navigator.serial) { stan("Ta przeglądarka nie obsługuje USB. Otwórz stronę w Chrome lub Edge.", true); return; }
+  let p;
+  try { p = await navigator.serial.requestPort(); } catch { stan("Nie wybrano portu"); return; }
+  polacz(p);
+};
+
+function stopDemo() {
+  if (!demo) return;
+  clearInterval(demo); demo = null;
+  $("demoInfo").hidden = true; $("demo").textContent = "Demo";
+  wyczysc(); stan("Niepołączono");
+}
+
+$("demo").onclick = () => {
+  if (demo) { stopDemo(); return; }
+  if (port) { stan("Najpierw rozłącz ESP32, potem włącz demo"); return; }
+  wyczysc(); stan("Demo");
+  $("demoInfo").hidden = false; $("demo").textContent = "Zakończ demo";
+  let kat = -45, kier = 1;
+  const krok = () => {
+    const jest = kat >= 0 && kat <= 30;
+    obsluzLinie(JSON.stringify({ t_ms: Math.round(performance.now()), zrodlo: "radar", kat,
+      odleglosc_cm: jest ? 180 + Math.round(Math.random() * 25) : null, wykryto: jest }));
+    if (Math.abs(kat + kier * KROK) > 45) kier = -kier;
+    kat += kier * KROK;
+  };
+  krok(); demo = setInterval(krok, 1700);
+};
+
+$("widok").onchange = () => { recznyWidok = true; zmienWidok($("widok").value); };
+zmienWidok("staly");
+requestAnimationFrame(rysuj);
+if (auto) {
+  // ekran_radaru.py sam czyta USB i przysyla te same linie
+  $("polacz").hidden = $("demo").hidden = true;
+  stan("Łączę z ekran_radaru.py");
+  const dane = new EventSource("dane");
+  dane.onmessage = e => obsluzLinie(e.data);
+  dane.addEventListener("stan", e => { const s = JSON.parse(e.data); ostatni = 0; stan(s.tekst, s.blad); });
+  dane.onerror = () => { ostatni = 0; stan("Program ekran_radaru.py nie działa. Uruchom go ponownie w terminalu.", true); };
+} else {
+  // Jesli port byl juz raz wybrany, polacz bez pytania.
+  navigator.serial?.getPorts().then(p => { if (p.length === 1) polacz(p[0]); });
+}
+</script>
+</body>
+</html>
