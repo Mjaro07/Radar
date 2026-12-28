@@ -76,10 +76,12 @@ class Radar:
 class Aplikacja:
     """Serwer strony. Obrazy dostaje z głównej pętli przez pokaz()."""
 
-    def __init__(self, port, haslo, stanowiska, dziennik, radar, zrob_zdjecia):
+    def __init__(self, port, haslo, stanowiska, dziennik, radar, zrob_zdjecia, kolory):
         self.stanowiska, self.dziennik, self.radar = stanowiska, dziennik, radar
         self.zrob_zdjecia = zrob_zdjecia
         self.monitoring = True
+        self.kolory = kolory
+        self.oznaczany = None  # kolor balonów z celownikiem na obrazie, wspólny dla wszystkich oglądających
         self.obrazy = [(0, b"")] * len(stanowiska)  # (numer klatki, JPEG) dla każdej kamery
         self.nowa = threading.Condition()
         self.oczekiwane = "Basic " + base64.b64encode(f"kamera:{haslo}".encode()).decode()
@@ -100,7 +102,7 @@ class Aplikacja:
             self.nowa.notify_all()
 
     def stan(self):
-        return {"adres": self.adres, "monitoring": self.monitoring,
+        return {"adres": self.adres, "monitoring": self.monitoring, "oznaczany": self.oznaczany,
                 "kamery": [s.stan() for s in self.stanowiska], "radar": self.radar.stan(),
                 "wpisy": self.dziennik.licznik, "alarm": self.dziennik.ostatni_czlowiek}
 
@@ -165,6 +167,10 @@ class ObslugaHTTP(BaseHTTPRequestHandler):
         elif self.path in ("/monitoring/wlacz", "/monitoring/wylacz"):
             self.app.monitoring = self.path.endswith("/wlacz")
             self._odpowiedz({"monitoring": self.app.monitoring})
+        elif self.path == "/oznacz/brak" or self.path.removeprefix("/oznacz/") in self.app.kolory:
+            kolor = self.path.rsplit("/", 1)[1]
+            self.app.oznaczany = None if kolor == "brak" else kolor
+            self._odpowiedz({"oznaczany": self.app.oznaczany})
         elif self.path == "/zdjecie":
             self._odpowiedz({"pliki": self.app.zrob_zdjecia()})
         else:

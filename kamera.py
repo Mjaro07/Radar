@@ -233,6 +233,30 @@ def nazwa_koloru(odcien, nasycenie):
     return next(nazwa for nazwa, koniec in NAZWY_KOLOROW if round(odcien) % 180 <= koniec)
 
 
+def okragly(kontur):
+    """Czy plama ma kształt balonu: bez wcięć i prawie okrągła."""
+    otoczka = cv2.convexHull(kontur)
+    pole_otoczki = cv2.contourArea(otoczka)
+    okraglosc = 4 * math.pi * pole_otoczki / cv2.arcLength(otoczka, True) ** 2
+    return cv2.contourArea(kontur) / pole_otoczki >= 0.88 and okraglosc >= 0.87  # koło ma 1, kwadrat 0.79
+
+
+def odetnij_tlo(kontur, maska, nasycenie, jasnosc):
+    """Balon sklejony z tłem w podobnym kolorze (np. z rośliną): zostawia jego najmocniejszy kolor.
+
+    Zwraca (kontur, maska) największej pozostałej plamy albo None.
+    """
+    plama = np.zeros_like(maska)
+    cv2.drawContours(plama, [kontur], -1, 1, -1)
+    piksele = (plama & maska) > 0
+    mocne = piksele & (nasycenie >= 0.7 * np.median(nasycenie[piksele])) & (jasnosc >= 0.6 * np.median(jasnosc[piksele]))
+    bok = max(5, round(math.sqrt(cv2.contourArea(kontur)) / 8)) | 1  # odrywa cienkie połączenia
+    mocne = cv2.morphologyEx(mocne.astype(np.uint8), cv2.MORPH_CLOSE, JADRO)
+    mocne = cv2.morphologyEx(mocne, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bok, bok)))
+    kontury, _ = cv2.findContours(mocne, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return (max(kontury, key=cv2.contourArea), mocne) if kontury else None
+
+
 def znajdz_balony(hsv, min_pole):
     """Zwraca listę par (nazwa koloru, prostokąt) dla okrągłych plam w mocnym kolorze."""
     odcien, nasycenie, jasnosc = cv2.split(hsv)
@@ -249,21 +273,25 @@ def znajdz_balony(hsv, min_pole):
         maska = cv2.morphologyEx(maska, cv2.MORPH_CLOSE, JADRO, iterations=2)
         kontury, _ = cv2.findContours(maska, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for kontur in kontury:
+            if cv2.contourArea(kontur) < min_pole:
+                continue
+            x, y, w, h = cv2.boundingRect(kontur)  # dalej liczymy tylko na tym wycinku
+            wycinek = np.s_[y:y + h, x:x + w]
+            kontur, kolorowe = kontur - (x, y), maska[wycinek]
+            if not okragly(kontur):
+                reszta = odetnij_tlo(kontur, kolorowe, nasycenie[wycinek], jasnosc[wycinek])
+                if not reszta or cv2.contourArea(reszta[0]) < min_pole or not okragly(reszta[0]):
+                    continue
+                kontur, kolorowe = reszta
             pole = cv2.contourArea(kontur)
-            if pole < min_pole:
-                continue
-            otoczka = cv2.convexHull(kontur)
-            pole_otoczki = cv2.contourArea(otoczka)
-            okraglosc = 4 * math.pi * pole_otoczki / cv2.arcLength(otoczka, True) ** 2
-            if pole / pole_otoczki < 0.88 or okraglosc < 0.87:  # koło ma 1, kwadrat 0.79
-                continue
-            wnetrze = np.zeros_like(maska)
+            wnetrze = np.zeros_like(kolorowe)
             cv2.drawContours(wnetrze, [kontur], -1, 1, -1)
-            piksele = (wnetrze & maska) > 0
-            kat = odcien[piksele].astype(float) * 2 * math.pi / 180
+            piksele = (wnetrze & kolorowe) > 0
+            kat = odcien[wycinek][piksele].astype(float) * 2 * math.pi / 180
             sredni = math.atan2(np.sin(kat).mean(), np.cos(kat).mean()) * 180 / (2 * math.pi)
-            nazwa = nazwa_koloru(sredni % 180, np.median(nasycenie[piksele]))
-            balony.append((pole, nazwa, cv2.boundingRect(kontur)))
+            nazwa = nazwa_koloru(sredni % 180, np.median(nasycenie[wycinek][piksele]))
+            a, b, w, h = cv2.boundingRect(kontur)
+            balony.append((pole, nazwa, (x + a, y + b, w, h)))
 
     # Ten sam balon wychodzi w kilku zakresach: zostaje największa plama.
     wynik = []
@@ -464,10 +492,11 @@ class Stanowisko:
             obraz = cv2.resize(obraz, (MAKS_SZEROKOSC, wys), interpolation=cv2.INTER_AREA)
         return obraz
 
-    def przetworz(self, obraz, model, a, teraz, dziennik, monitoring):
+    def przetworz(self, obraz, model, a, teraz, dziennik, monitoring, oznaczany=None):
         """Rozpoznaje obiekty w klatce, wypisuje pomiary i rysuje podgląd.
 
         Przy wyłączonym monitoringu tylko pokazuje obraz i dalej uczy się tła.
+        oznaczany to kolor balonów, które mają dostać celownik, albo None.
         """
         self.klatka_nr += 1
         wys, szer = obraz.shape[:2]
@@ -502,10 +531,15 @@ class Stanowisko:
         self.czysty = obraz.copy()  # bez ramek, do zapisu zdjęcia
         cv2.line(obraz, (szer // 2, 0), (szer // 2, wys), (120, 120, 120), 1)
         for (typ, kolor, (x, y, w, h)), (_, _, kat) in zip(obiekty, pomiary):
+            if kolor and kolor == oznaczany:
+                continue  # zamiast ramki dostanie celownik
             cv2.rectangle(obraz, (x, y), (x + w, y + h), KOLORY[typ], 2)
             podpis = f"{typ} {kolor}" if kolor else typ
             cv2.putText(obraz, f"{podpis} {kat:+.1f} st.", (x, max(20, y - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7 * wys / 480, KOLORY[typ], 2)
+        if oznaczany and monitoring:
+            obraz = oznacz(obraz, self.czysty, [(r, f"balon {kolor} {kat:+.1f} st.") for (_, kolor, r), (_, _, kat)
+                                                in zip(obiekty, pomiary) if kolor == oznaczany])
         self.napis = ("monitoring wylaczony" if not monitoring else
                       "ucze sie tla, nie wchodz w kadr" if uczy_sie else f"obiekty: {len(obiekty)}")
         self.podglad = obraz
@@ -539,6 +573,30 @@ class Stanowisko:
             self.jest_klatka.notify_all()
         self.watek.join(timeout=2)  # nie zamykamy kamery w trakcie czytania
         self.kamera.release()
+
+
+def oznacz(obraz, czysty, balony):
+    """Przygasza obraz i stawia celownik na podanych balonach (prostokąt, podpis)."""
+    wynik = cv2.convertScaleAbs(obraz, alpha=0.35)
+    maska = np.zeros(obraz.shape[:2], np.uint8)
+    kola = [((x + w // 2, y + h // 2), max(w, h) // 2 + 6, podpis) for (x, y, w, h), podpis in balony]
+    for srodek, promien, _ in kola:
+        cv2.circle(maska, srodek, promien, 255, -1)
+    cv2.copyTo(czysty, maska, wynik)
+    skala = obraz.shape[0] / 480
+    grubosc = max(2, round(2 * skala))
+    for (sx, sy), promien, podpis in kola:
+        cv2.circle(wynik, (sx, sy), promien, (255, 255, 255), grubosc)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cv2.line(wynik, (sx + dx * promien * 3 // 4, sy + dy * promien * 3 // 4),
+                     (sx + dx * promien * 5 // 4, sy + dy * promien * 5 // 4), (255, 255, 255), grubosc)
+        (szer, wys), _ = cv2.getTextSize(podpis, cv2.FONT_HERSHEY_SIMPLEX, 0.7 * skala, grubosc)
+        x = max(0, min(sx - szer // 2, obraz.shape[1] - szer))
+        y = sy - promien * 5 // 4 - round(8 * skala)
+        if y < wys:  # balon przy górnej krawędzi: podpis pod spodem
+            y = sy + promien * 5 // 4 + wys + round(8 * skala)
+        cv2.putText(wynik, podpis, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7 * skala, (255, 255, 255), grubosc)
+    return wynik
 
 
 def zapisz_zdjecia(stanowiska):
@@ -599,7 +657,7 @@ def main():
     if a.aplikacja:
         try:
             aplikacja = Aplikacja(a.port, haslo_kamery(), stanowiska, dziennik, Radar(a.radar),
-                                  lambda: zapisz_zdjecia(stanowiska))
+                                  lambda: zapisz_zdjecia(stanowiska), {nazwa for nazwa, _ in NAZWY_KOLOROW})
         except OSError as blad:
             sys.exit(f"Nie mogę uruchomić aplikacji na porcie {a.port} ({blad}). "
                      "Może program już działa w innym terminalu?")
@@ -617,10 +675,11 @@ def main():
                 print("Żadna kamera nie daje obrazu - koniec.", file=sys.stderr)
                 break
             monitoring = aplikacja is None or aplikacja.monitoring
+            oznaczany = aplikacja.oznaczany if aplikacja else None
             for nr, s in enumerate(stanowiska):
                 obraz = s.wez_klatke()
                 if obraz is not None:
-                    s.przetworz(obraz, model, a, time.monotonic() - start, dziennik, monitoring)
+                    s.przetworz(obraz, model, a, time.monotonic() - start, dziennik, monitoring, oznaczany)
                 if aplikacja and (obraz is not None or s.brak_obrazu != pokazany_brak[nr]):
                     pokazany_brak[nr] = s.brak_obrazu
                     aplikacja.pokaz(nr, s.panel())

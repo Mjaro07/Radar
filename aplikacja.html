@@ -42,6 +42,7 @@ section{background:var(--karta);border:1px solid var(--linia);border-radius:10px
 .obiekt{display:inline-flex;gap:6px;align-items:center}
 .cichy{color:var(--cichy)}
 .kropka{width:12px;height:12px;border-radius:50%;flex:none;border:1px solid #0004;background:var(--k,#8b9690)}
+#oznaczanie{grid-column:1/-1}#oznaczanie .pasek{margin:0}#oznaczanie .pasek h2{margin-right:0}
 #radar{grid-column:span 5;align-self:start}#dzien{grid-column:span 7}
 #radar canvas{display:block;width:100%;aspect-ratio:2/1.08;margin-top:10px}
 .pasek{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
@@ -70,6 +71,9 @@ footer{padding-block:18px;color:var(--cichy);font-size:.9rem}
 </header>
 <main>
   <div id="kamery"></div>
+  <section id="oznaczanie"><div class="pasek"><h2 id="oznacz-tytul">Oznaczaj balony</h2>
+    <select id="oznacz" aria-labelledby="oznacz-tytul"><option value="brak">Wyłączone</option></select>
+    <span id="oznacz-opis" role="status"></span></div></section>
   <section id="radar"><div class="pasek"><h2>Radar</h2><span class="cichy" id="radar-opis"></span></div>
     <canvas role="img" aria-label="Ekran radaru"></canvas></section>
   <section id="dzien">
@@ -138,6 +142,23 @@ function rysujKamery(kamery) {
     p.replaceChildren(...(k.obiekty.length ? k.obiekty.map(o => obiekt(o.typ, o.kolor, kat(o.kat))) : [wezel("span", info, "cichy")]));
   });
 }
+
+/* --- oznaczanie balonów wybranego koloru --- */
+el("oznacz").append(...Object.keys(KOLORY).map(k => new Option(KOLORY[k][0][0].toUpperCase() + KOLORY[k][0].slice(1), k)));
+function rysujOznaczanie() {
+  const k = stan.oznaczany;
+  if (document.activeElement !== el("oznacz")) el("oznacz").value = k || "brak";
+  const opis = stan.kamery.map(s => {
+    const b = s.obiekty.filter(o => o.typ === "balon" && o.kolor === k);
+    return kamera(s.nazwa) + ": " + (b.length ? `${b.length} (${b.map(o => kat(o.kat)).join(", ")})` : "0");
+  }).join("   ·   ");
+  const tekst = !k ? "Wybierz kolor, a pasujące balony dostaną celownik na obrazie." : !stan.monitoring ? "Monitoring wyłączony" : opis;
+  if (el("oznacz-opis").textContent !== tekst) el("oznacz-opis").textContent = tekst;
+}
+el("oznacz").onchange = async () => {
+  const wybor = el("oznacz").value; el("oznacz").blur();
+  try { await wyslij("/oznacz/" + wybor); await odswiez(); } catch { dymek("Nie udało się. Spróbuj jeszcze raz."); }
+};
 
 /* --- radar --- */
 function rysujRadar(r) {
@@ -239,7 +260,7 @@ async function odswiez() {
   el("monitoring").textContent = stan.monitoring ? "Wyłącz monitoring" : "Włącz monitoring";
   el("monitoring").classList.toggle("glowny", !stan.monitoring);
   el("adres").textContent = stan.adres;
-  rysujKamery(stan.kamery); rysujRadar(stan.radar); sprawdzAlarm(stan.alarm);
+  rysujKamery(stan.kamery); rysujOznaczanie(); rysujRadar(stan.radar); sprawdzAlarm(stan.alarm);
   const klucz = stan.wpisy + new Date().toDateString();
   if (klucz !== wczytane && await wczytajDzien()) wczytane = klucz;
 }

@@ -36,6 +36,9 @@ Przez USB, jeden JSON w jednej linii na kazdy pomiar:
 Otwiera sie sama na laptopie. Na telefonie lub innym komputerze w tym samym WiFi trzeba wpisac adres,
 ktory jest na dole strony. Uzytkownik: `kamera`, haslo: w pliku `haslo_kamery.txt` na laptopie.
 
+"Oznaczaj balony": po wybraniu koloru pasujace balony dostaja na obrazie celownik, a reszta jest przygaszona.
+Obok widac, ile ich jest na kazdej kamerze i pod jakim katem.
+
 Ekran radaru dziala po dodaniu `--radar PORT_USB` (np. `--radar /dev/cu.usbserial-10`).
 Czyta format opisany wyzej, 115200 baud. Jeden port USB moze czytac tylko jeden program naraz.
 
