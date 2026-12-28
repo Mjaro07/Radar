@@ -9,16 +9,27 @@ Kąt: 0 = na wprost, minus = w lewo, plus = w prawo.
 Uruchomienie:
     python kamera.py                          kamera nr 0
     python kamera.py --zrodlo usb             płytka XIAO ESP32S3 Sense przez USB
+    python kamera.py --zrodlo wifi            ta sama płytka przez WiFi (najpierw ustaw_wifi.py)
+    python kamera.py --zrodlo wifi:ADRES_IP   jak wyżej, gdy nazwa kamera1.local nie działa
+    python kamera.py --zrodlo wifi --strona   dodatkowo podgląd w przeglądarce na innym komputerze
     python kamera.py --zrodlo 1               inna kamera
     python kamera.py --zrodlo http://IP/...   strumień z sieci
 Klawisze (kliknij najpierw okno z obrazem):
     s = zapisz zdjęcie do folderu zdjecia,  q = koniec
 """
 import argparse
+import base64
+import collections
+import hmac
+import http.client
 import json
 import math
+import secrets
+import socket
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cv2
@@ -29,6 +40,7 @@ from ultralytics import YOLO
 
 OKNO = "Monitoring strefy"
 ZDJECIA = Path(__file__).parent / "zdjecia"
+PLIK_HASLA = Path(__file__).parent / "haslo_kamery.txt"  # poza GitHubem
 KLATKI_NA_START = 30  # tyle klatek program uczy się pustego tła
 JADRO = np.ones((5, 5), np.uint8)
 KLASA_CZLOWIEK = 0  # numer klasy "person" w modelu YOLO
@@ -106,6 +118,181 @@ def najwiekszy_obiekt(maska, min_pole):
     return cv2.boundingRect(najwiekszy)
 
 
+def haslo_kamery():
+    """Hasło do kamery i strony. Za pierwszym razem losuje je i zapisuje do pliku."""
+    if not PLIK_HASLA.exists():
+        PLIK_HASLA.touch(mode=0o600)
+        PLIK_HASLA.write_text(secrets.token_hex(6) + "\n")
+    return PLIK_HASLA.read_text().strip()
+
+
+class KameraWiFi:
+    """Płytka z programem kamera_usb.ino przez WiFi. Metody jak w cv2.VideoCapture.
+
+    Klatki odbiera osobny wątek, a read() daje zawsze najnowszą, więc obraz się nie opóźnia.
+    """
+    PORT = 80
+
+    def __init__(self, adres, jakosc):
+        self.adres = adres
+        self.naglowki = {"X-Haslo": haslo_kamery(), "X-Jakosc": str(jakosc)}
+        self.nowa = threading.Condition()
+        self.dane = None  # najnowsza, jeszcze nieodebrana klatka JPEG
+        self.sygnal = None
+        self.czasy = collections.deque(maxlen=20)
+        self.blad = None
+        self.zle_haslo = False
+        self.koniec = False
+        threading.Thread(target=self._odbieraj, daemon=True).start()
+
+    def _odbieraj(self):
+        while not self.koniec and not self.zle_haslo:
+            polaczenie = None
+            try:
+                ip = socket.gethostbyname(self.adres)
+                polaczenie = http.client.HTTPConnection(ip, self.PORT, timeout=4)
+                polaczenie.request("GET", "/strumien", headers=self.naglowki)
+                self._strumien(polaczenie.getresponse())
+            except (OSError, ValueError, http.client.HTTPException) as blad:
+                self.blad = blad
+            finally:
+                if polaczenie:
+                    polaczenie.close()
+            time.sleep(0.5)
+
+    def _strumien(self, odpowiedz):
+        if odpowiedz.status == 403:
+            with self.nowa:
+                self.zle_haslo = True
+                self.nowa.notify_all()
+            return
+        if odpowiedz.status != 200:
+            raise http.client.HTTPException(f"kamera odpowiedziała kodem {odpowiedz.status}")
+        sygnal = None
+        while not self.koniec:
+            linia = odpowiedz.readline()
+            if not linia:
+                return
+            nazwa, _, wartosc = linia.decode("latin-1").partition(":")
+            if nazwa == "X-Sygnal":
+                sygnal = int(wartosc)
+            elif nazwa == "Content-Length":
+                odpowiedz.readline()  # pusta linia po nagłówkach
+                dane = odpowiedz.read(int(wartosc))
+                with self.nowa:
+                    self.dane, self.sygnal = dane, sygnal
+                    self.czasy.append(time.monotonic())
+                    self.nowa.notify_all()
+
+    def isOpened(self):
+        print(f"Łączę z kamerą {self.adres} (do 30 s)...", file=sys.stderr)
+        return self.read(30)[0]
+
+    def read(self, czekaj=15):
+        """Czeka na nową klatkę. Krótkie zerwanie WiFi nie kończy programu."""
+        termin = time.monotonic() + czekaj
+        while True:
+            with self.nowa:
+                self.nowa.wait_for(lambda: self.dane or self.zle_haslo, termin - time.monotonic())
+                dane, self.dane = self.dane, None
+            if self.zle_haslo:
+                sys.exit("Kamera odrzuciła hasło. Podłącz ją przez USB i uruchom ustaw_wifi.py.")
+            if dane is None:
+                print(f"Brak obrazu z kamery {self.adres}: {self.blad}", file=sys.stderr)
+                return False, None
+            obraz = cv2.imdecode(np.frombuffer(dane, np.uint8), cv2.IMREAD_COLOR)
+            if obraz is not None:
+                return True, obraz
+
+    def opis(self):
+        """Siła sygnału i szybkość, do pokazania na podglądzie."""
+        if self.sygnal is None or len(self.czasy) < 2:
+            return ""
+        ocena = "dobry" if self.sygnal >= -65 else "sredni" if self.sygnal >= -75 else "slaby"
+        na_sekunde = (len(self.czasy) - 1) / (self.czasy[-1] - self.czasy[0])
+        return f"WiFi {self.sygnal} dBm ({ocena}), {na_sekunde:.0f} kl/s"
+
+    def release(self):
+        self.koniec = True
+
+
+class Strona:
+    """Podgląd w przeglądarce, tylko po podaniu hasła (użytkownik: kamera)."""
+    HTML = ("<!doctype html><html lang=pl><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width'><title>Monitoring strefy</title>"
+            "<style>body{margin:0;background:#111;display:grid;place-items:center;height:100vh}"
+            "img{width:100vw;height:100vh;object-fit:contain}</style>"
+            "<img src=/obraz alt='Obraz z kamery'></html>").encode()
+
+    def __init__(self, port):
+        self.jpeg = None
+        self.nowa = threading.Condition()
+        strona = self
+        oczekiwane = "Basic " + base64.b64encode(f"kamera:{haslo_kamery()}".encode()).decode()
+
+        class Obsluga(BaseHTTPRequestHandler):
+            timeout = 10
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                podane = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(podane.encode(), oczekiwane.encode()):
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="Kamera"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(strona.HTML)))
+                    self.end_headers()
+                    self.wfile.write(strona.HTML)
+                elif self.path == "/obraz":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=klatka")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.obraz()
+                else:
+                    self.send_error(404)
+
+            def obraz(self):
+                try:
+                    while True:
+                        with strona.nowa:
+                            if not strona.nowa.wait(timeout=10):
+                                return
+                            jpeg = strona.jpeg
+                        self.wfile.write(b"--klatka\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+                except OSError:
+                    pass  # ktoś zamknął przeglądarkę
+
+        self.serwer = ThreadingHTTPServer(("", port), Obsluga)
+        self.serwer.daemon_threads = True
+        threading.Thread(target=self.serwer.serve_forever, daemon=True).start()
+        print(f"Podgląd: http://{adres_laptopa()}:{port}  użytkownik: kamera, "
+              f"hasło w pliku {PLIK_HASLA.name}", file=sys.stderr)
+
+    def pokaz(self, obraz):
+        jpeg = cv2.imencode(".jpg", obraz, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+        with self.nowa:
+            self.jpeg = jpeg
+            self.nowa.notify_all()
+
+
+def adres_laptopa():
+    """Adres IP laptopa w sieci domowej (connect na UDP niczego nie wysyła)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.168.0.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return "localhost"
+
+
 def nazwa_koloru(odcien, nasycenie):
     # Różowy ma prawie ten sam odcień co czerwony, tylko jest bledszy.
     if nasycenie < 140 and (odcien >= 151 or odcien <= 3):
@@ -154,6 +341,42 @@ def znajdz_balony(hsv, min_pole):
     return wynik
 
 
+class PewneBalony:
+    """Przepuszcza balon dopiero, gdy widać go w tym samym miejscu w 3 z ostatnich 5 klatek."""
+    OKNO_KLATEK = 5
+    ILE_TRAFIEN = 3
+
+    def __init__(self):
+        self.slady = []  # [prostokąt, historia: nazwa koloru albo None w każdej klatce]
+
+    def sprawdz(self, balony):
+        """Zwraca dwie listy: pewne balony (nazwa, prostokąt) i prostokąty jeszcze niepewnych."""
+        pewne, niepewne = [], []
+        wolne = list(self.slady)
+        for nazwa, prostokat in balony:
+            slad = min(wolne, key=lambda s: self._odleglosc(s[0], prostokat), default=None)
+            if slad and self._odleglosc(slad[0], prostokat) <= max(prostokat[2:]):
+                wolne.remove(slad)
+            else:
+                slad = [prostokat, collections.deque(maxlen=self.OKNO_KLATEK)]
+                self.slady.append(slad)
+            slad[0] = prostokat
+            slad[1].append(nazwa)
+            nazwy = [n for n in slad[1] if n]
+            if len(nazwy) >= self.ILE_TRAFIEN:
+                pewne.append((max(set(nazwy), key=nazwy.count), prostokat))
+            else:
+                niepewne.append(prostokat)
+        for slad in wolne:
+            slad[1].append(None)
+        self.slady = [s for s in self.slady if any(s[1])]
+        return pewne, niepewne
+
+    @staticmethod
+    def _odleglosc(a, b):
+        return math.hypot(a[0] + a[2] / 2 - b[0] - b[2] / 2, a[1] + a[3] / 2 - b[1] - b[3] / 2)
+
+
 def znajdz_ludzi(model, obraz, pewnosc):
     """Zwraca listę prostokątów (x, y, szer, wys) z ludźmi."""
     wynik = model.predict(obraz, classes=[KLASA_CZLOWIEK], conf=pewnosc, verbose=False)[0]
@@ -170,13 +393,13 @@ def zamaz(maska, prostokat, margines=0.1):
     maska[max(0, y - dy):y + h + dy, max(0, x - dx):x + w + dx] = 0
 
 
-def rozpoznaj(ludzie, hsv, ruch, min_pole):
+def rozpoznaj(ludzie, balony, niepewne, ruch, min_pole):
     """Zwraca listę trójek (typ, nazwa koloru, prostokąt). ruch=None oznacza, że tło nie jest jeszcze znane."""
     obiekty = [("czlowiek", None, r) for r in ludzie]
-    obiekty += [("balon", nazwa, r) for nazwa, r in znajdz_balony(hsv, min_pole)]
+    obiekty += [("balon", nazwa, r) for nazwa, r in balony]
     if ruch is not None:
         maska = cv2.inRange(ruch, 255, 255)  # 127 to cień, pomijamy
-        for _, _, prostokat in obiekty:
+        for prostokat in [r for _, _, r in obiekty] + niepewne:
             zamaz(maska, prostokat)
         inny = najwiekszy_obiekt(maska, min_pole)
         if inny:
@@ -186,7 +409,7 @@ def rozpoznaj(ludzie, hsv, ruch, min_pole):
 
 def main():
     p = argparse.ArgumentParser(description="Wykrywanie obiektu kamerą")
-    p.add_argument("--zrodlo", default="0", help="usb, numer kamery, adres strumienia albo plik wideo")
+    p.add_argument("--zrodlo", default="0", help="usb, wifi, wifi:ADRES_IP, numer kamery, adres strumienia albo plik wideo")
     p.add_argument("--pole-widzenia", type=float, default=70.0,
                    help="poziomy kąt widzenia kamery w stopniach")
     p.add_argument("--min-pole", type=float, default=0.5,
@@ -196,11 +419,17 @@ def main():
     p.add_argument("--model", default="yolo11n.pt", help="model YOLO (pobierze się za pierwszym razem)")
     p.add_argument("--co-ile", type=float, default=0.2, help="co ile sekund wypisać pomiar")
     p.add_argument("--bez-okna", action="store_true", help="tylko dane, bez podglądu")
+    p.add_argument("--jakosc", type=int, default=20,
+                   help="kompresja obrazu przez WiFi, 8-40: więcej = szybciej, ale gorszy obraz")
+    p.add_argument("--strona", action="store_true", help="podgląd w przeglądarce w sieci domowej")
+    p.add_argument("--port", type=int, default=8000, help="port strony z podglądem")
     a = p.parse_args()
 
     model = YOLO(a.model)
     if a.zrodlo == "usb":
         kamera = KameraUSB()
+    elif a.zrodlo.split(":")[0] == "wifi":
+        kamera = KameraWiFi(a.zrodlo.partition(":")[2] or "kamera1.local", a.jakosc)
     else:
         kamera = cv2.VideoCapture(int(a.zrodlo) if a.zrodlo.isdigit() else a.zrodlo)
     if not kamera.isOpened():
@@ -208,9 +437,11 @@ def main():
 
     tlo = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=40, detectShadows=True)
 
+    strona = Strona(a.port) if a.strona else None
     if not a.bez_okna:
         cv2.namedWindow(OKNO)
 
+    pewne_balony = PewneBalony()
     start = time.monotonic()
     ostatni_wpis = -a.co_ile
     klatka_nr = 0
@@ -227,8 +458,9 @@ def main():
             ruch = tlo.apply(cv2.GaussianBlur(obraz, (5, 5), 0))
             uczy_sie = klatka_nr <= KLATKI_NA_START
             ludzie = znajdz_ludzi(model, obraz, a.pewnosc)
-            obiekty = rozpoznaj(ludzie, hsv, None if uczy_sie else ruch,
-                                a.min_pole / 100 * wys * szer)
+            min_pole = a.min_pole / 100 * wys * szer
+            balony, niepewne = pewne_balony.sprawdz(znajdz_balony(hsv, min_pole))
+            obiekty = rozpoznaj(ludzie, balony, niepewne, None if uczy_sie else ruch, min_pole)
             pomiary = [(typ, kolor, round(kat_z_piksela(x + w / 2, szer, a.pole_widzenia), 1))
                        for typ, kolor, (x, y, w, h) in obiekty]
 
@@ -240,7 +472,7 @@ def main():
                     print(json.dumps({"t_ms": int(teraz * 1000), "zrodlo": "kamera", "typ": typ,
                                       "kolor": kolor, "kat": kat, "wykryto": typ is not None}), flush=True)
 
-            if not a.bez_okna:
+            if strona or not a.bez_okna:
                 czysty = obraz.copy()  # bez ramek, do zapisu zdjęcia
                 cv2.line(obraz, (szer // 2, 0), (szer // 2, wys), (120, 120, 120), 1)
                 for (typ, kolor, (x, y, w, h)), (_, _, kat) in zip(obiekty, pomiary):
@@ -253,6 +485,12 @@ def main():
                 else:
                     napis = f"obiekty: {len(obiekty)}"
                 cv2.putText(obraz, napis, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                if isinstance(kamera, KameraWiFi):
+                    cv2.putText(obraz, kamera.opis(), (10, wys - 12),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            if strona:
+                strona.pokaz(obraz)
+            if not a.bez_okna:
                 cv2.imshow(OKNO, obraz)
                 klawisz = cv2.waitKey(1) & 0xFF
                 if klawisz == ord("q"):
