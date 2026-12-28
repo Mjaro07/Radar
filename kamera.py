@@ -7,7 +7,8 @@ Rozpoznaje obiekty w obrazie i podaje kąt, pod jakim je widać:
 Kąt: 0 = na wprost, minus = w lewo, plus = w prawo.
 
 Uruchomienie:
-    python kamera.py                          kamera nr 0
+    python kamera.py                          kamera laptopa
+    python kamera.py --zrodlo wifi laptop     płytka i laptop naraz, obrazy obok siebie
     python kamera.py --zrodlo usb             płytka XIAO ESP32S3 Sense przez USB
     python kamera.py --zrodlo wifi            ta sama płytka przez WiFi (najpierw ustaw_wifi.py)
     python kamera.py --zrodlo wifi:ADRES_IP   jak wyżej, gdy nazwa kamera1.local nie działa
@@ -15,7 +16,7 @@ Uruchomienie:
     python kamera.py --zrodlo 1               inna kamera
     python kamera.py --zrodlo http://IP/...   strumień z sieci
 Klawisze (kliknij najpierw okno z obrazem):
-    s = zapisz zdjęcie do folderu zdjecia,  q = koniec
+    s = zapisz zdjęcie z każdej kamery do folderu zdjecia,  q = koniec
 """
 import argparse
 import base64
@@ -41,6 +42,8 @@ from ultralytics import YOLO
 OKNO = "Monitoring strefy"
 ZDJECIA = Path(__file__).parent / "zdjecia"
 PLIK_HASLA = Path(__file__).parent / "haslo_kamery.txt"  # poza GitHubem
+MAKS_SZEROKOSC = 1280  # większy obraz tylko spowalnia rozpoznawanie
+WYSOKOSC_PANELU = 480  # gdy kamer jest kilka
 KLATKI_NA_START = 30  # tyle klatek program uczy się pustego tła
 JADRO = np.ones((5, 5), np.uint8)
 KLASA_CZLOWIEK = 0  # numer klasy "person" w modelu YOLO
@@ -186,9 +189,12 @@ class KameraWiFi:
 
     def isOpened(self):
         print(f"Łączę z kamerą {self.adres} (do 30 s)...", file=sys.stderr)
-        return self.read(30)[0]
+        ok = self.read(30)[0]
+        if not ok and not self.zle_haslo:
+            print(f"Kamera {self.adres} nie odpowiada: {self.blad}", file=sys.stderr)
+        return ok
 
-    def read(self, czekaj=15):
+    def read(self, czekaj=3):
         """Czeka na nową klatkę. Krótkie zerwanie WiFi nie kończy programu."""
         termin = time.monotonic() + czekaj
         while True:
@@ -196,9 +202,9 @@ class KameraWiFi:
                 self.nowa.wait_for(lambda: self.dane or self.zle_haslo, termin - time.monotonic())
                 dane, self.dane = self.dane, None
             if self.zle_haslo:
-                sys.exit("Kamera odrzuciła hasło. Podłącz ją przez USB i uruchom ustaw_wifi.py.")
+                print("Kamera odrzuciła hasło. Podłącz ją przez USB i uruchom ustaw_wifi.py.", file=sys.stderr)
+                return False, None
             if dane is None:
-                print(f"Brak obrazu z kamery {self.adres}: {self.blad}", file=sys.stderr)
                 return False, None
             obraz = cv2.imdecode(np.frombuffer(dane, np.uint8), cv2.IMREAD_COLOR)
             if obraz is not None:
@@ -407,11 +413,132 @@ def rozpoznaj(ludzie, balony, niepewne, ruch, min_pole):
     return obiekty
 
 
+def otworz(zrodlo, jakosc):
+    """Zwraca parę (nazwa kamery, kamera) dla jednego źródła z --zrodlo."""
+    if zrodlo == "usb":
+        return "plytka", KameraUSB()
+    if zrodlo.split(":")[0] == "wifi":
+        return "plytka", KameraWiFi(zrodlo.partition(":")[2] or "kamera1.local", jakosc)
+    if zrodlo in ("laptop", "0"):
+        return "laptop", cv2.VideoCapture(0)
+    return zrodlo, cv2.VideoCapture(int(zrodlo) if zrodlo.isdigit() else zrodlo)
+
+
+class Stanowisko:
+    """Jedna kamera razem ze wszystkim, co program o niej pamięta (tło, balony, ostatni obraz).
+
+    Klatki czyta osobny wątek, żeby zacięcie jednej kamery nie zatrzymywało drugiej.
+    """
+
+    def __init__(self, nazwa, kamera, pole_widzenia, plik, jest_klatka):
+        self.nazwa, self.kamera, self.pole_widzenia = nazwa, kamera, pole_widzenia
+        self.plik = plik  # z pliku wideo bierzemy każdą klatkę, z kamery tylko najnowszą
+        self.jest_klatka = jest_klatka  # wspólne dla wszystkich kamer
+        self.tlo = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=40, detectShadows=True)
+        self.pewne_balony = PewneBalony()
+        self.klatka = None  # najnowsza, jeszcze nieprzetworzona
+        self.klatka_nr = 0
+        self.ostatni_wpis = -math.inf
+        self.dziala = True  # False = kamera już nie wróci
+        self.brak_obrazu = False
+        self.koniec = False
+        self.czysty = self.podglad = None
+        self.watek = threading.Thread(target=self._czytaj, daemon=True)
+        self.watek.start()
+
+    def _czytaj(self):
+        while not self.koniec:
+            ok, obraz = self.kamera.read()
+            if ok == self.brak_obrazu:  # piszemy tylko, gdy coś się zmieniło
+                print(f"Kamera {self.nazwa}: {'obraz wrócił' if ok else 'brak obrazu'}.", file=sys.stderr)
+            with self.jest_klatka:
+                self.brak_obrazu = not ok
+                if ok:
+                    if self.plik:
+                        self.jest_klatka.wait_for(lambda: self.klatka is None or self.koniec)
+                    self.klatka = obraz
+                elif not isinstance(self.kamera, KameraWiFi) or self.kamera.zle_haslo:
+                    self.dziala = False  # tylko WiFi samo łączy się ponownie
+                self.jest_klatka.notify_all()
+            if not self.dziala:
+                return
+
+    def wez_klatke(self):
+        with self.jest_klatka:
+            obraz, self.klatka = self.klatka, None
+            self.jest_klatka.notify_all()
+        if obraz is not None and obraz.shape[1] > MAKS_SZEROKOSC:
+            wys = round(obraz.shape[0] * MAKS_SZEROKOSC / obraz.shape[1])
+            obraz = cv2.resize(obraz, (MAKS_SZEROKOSC, wys), interpolation=cv2.INTER_AREA)
+        return obraz
+
+    def przetworz(self, obraz, model, a, teraz):
+        """Rozpoznaje obiekty w klatce, wypisuje pomiary i rysuje podgląd."""
+        self.klatka_nr += 1
+        wys, szer = obraz.shape[:2]
+        hsv = cv2.cvtColor(obraz, cv2.COLOR_BGR2HSV)
+
+        ruch = self.tlo.apply(cv2.GaussianBlur(obraz, (5, 5), 0))
+        uczy_sie = self.klatka_nr <= KLATKI_NA_START
+        ludzie = znajdz_ludzi(model, obraz, a.pewnosc)
+        min_pole = a.min_pole / 100 * wys * szer
+        balony, niepewne = self.pewne_balony.sprawdz(znajdz_balony(hsv, min_pole))
+        obiekty = rozpoznaj(ludzie, balony, niepewne, None if uczy_sie else ruch, min_pole)
+        pomiary = [(typ, kolor, round(kat_z_piksela(x + w / 2, szer, self.pole_widzenia), 1))
+                   for typ, kolor, (x, y, w, h) in obiekty]
+
+        # Jedna linia na obiekt; gdy pusto, jedna linia z "wykryto": false.
+        if not uczy_sie and teraz - self.ostatni_wpis >= a.co_ile:
+            self.ostatni_wpis = teraz
+            for typ, kolor, kat in pomiary or [(None, None, None)]:
+                print(json.dumps({"t_ms": int(teraz * 1000), "zrodlo": "kamera", "kamera": self.nazwa,
+                                  "typ": typ, "kolor": kolor, "kat": kat, "wykryto": typ is not None}),
+                      flush=True)
+
+        if not a.strona and a.bez_okna:
+            return
+        self.czysty = obraz.copy()  # bez ramek, do zapisu zdjęcia
+        cv2.line(obraz, (szer // 2, 0), (szer // 2, wys), (120, 120, 120), 1)
+        for (typ, kolor, (x, y, w, h)), (_, _, kat) in zip(obiekty, pomiary):
+            cv2.rectangle(obraz, (x, y), (x + w, y + h), KOLORY[typ], 2)
+            podpis = f"{typ} {kolor}" if kolor else typ
+            cv2.putText(obraz, f"{podpis} {kat:+.1f} st.", (x, max(20, y - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7 * wys / 480, KOLORY[typ], 2)
+        self.napis = "ucze sie tla, nie wchodz w kadr" if uczy_sie else f"obiekty: {len(obiekty)}"
+        self.podglad = obraz
+
+    def panel(self, wysokosc=None):
+        """Podgląd z napisami, przeskalowany do podanej wysokości."""
+        if self.podglad is None:
+            obraz, napis = np.zeros((480, 640, 3), np.uint8), "czekam na obraz"
+        else:
+            obraz, napis = self.podglad, self.napis
+        szer = round(obraz.shape[1] * wysokosc / obraz.shape[0]) if wysokosc else obraz.shape[1]
+        obraz = cv2.resize(obraz, (szer, wysokosc or obraz.shape[0]))
+        kolor = (0, 255, 0)
+        if self.brak_obrazu:
+            napis, kolor = "BRAK OBRAZU", (0, 0, 255)
+        cv2.putText(obraz, f"{self.nazwa}: {napis}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, kolor, 2)
+        if isinstance(self.kamera, KameraWiFi) and not self.brak_obrazu:
+            cv2.putText(obraz, self.kamera.opis(), (10, obraz.shape[0] - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, kolor, 2)
+        return obraz
+
+    def zamknij(self):
+        with self.jest_klatka:
+            self.koniec = True
+            self.jest_klatka.notify_all()
+        self.watek.join(timeout=2)  # nie zamykamy kamery w trakcie czytania
+        self.kamera.release()
+
+
 def main():
     p = argparse.ArgumentParser(description="Wykrywanie obiektu kamerą")
-    p.add_argument("--zrodlo", default="0", help="usb, wifi, wifi:ADRES_IP, numer kamery, adres strumienia albo plik wideo")
-    p.add_argument("--pole-widzenia", type=float, default=70.0,
-                   help="poziomy kąt widzenia kamery w stopniach")
+    p.add_argument("--zrodlo", nargs="+", default=["laptop"],
+                   help="jedna lub kilka kamer: laptop, usb, wifi, wifi:ADRES_IP, numer kamery, "
+                        "adres strumienia albo plik wideo")
+    p.add_argument("--pole-widzenia", type=float, nargs="+", default=[70.0],
+                   help="poziomy kąt widzenia w stopniach: jeden dla wszystkich kamer albo po kolei dla każdej")
     p.add_argument("--min-pole", type=float, default=0.5,
                    help="najmniejszy obiekt, w procentach obrazu")
     p.add_argument("--pewnosc", type=float, default=0.5,
@@ -424,86 +551,63 @@ def main():
     p.add_argument("--strona", action="store_true", help="podgląd w przeglądarce w sieci domowej")
     p.add_argument("--port", type=int, default=8000, help="port strony z podglądem")
     a = p.parse_args()
+    pola = a.pole_widzenia * len(a.zrodlo) if len(a.pole_widzenia) == 1 else a.pole_widzenia
+    if len(pola) != len(a.zrodlo):
+        p.error("--pole-widzenia: podaj jedną liczbę albo tyle, ile jest kamer")
 
     model = YOLO(a.model)
-    if a.zrodlo == "usb":
-        kamera = KameraUSB()
-    elif a.zrodlo.split(":")[0] == "wifi":
-        kamera = KameraWiFi(a.zrodlo.partition(":")[2] or "kamera1.local", a.jakosc)
-    else:
-        kamera = cv2.VideoCapture(int(a.zrodlo) if a.zrodlo.isdigit() else a.zrodlo)
-    if not kamera.isOpened():
-        sys.exit("Nie mogę otworzyć kamery. Sprawdź numer (--zrodlo) i zgodę na kamerę w systemie.")
+    jest_klatka = threading.Condition()
+    stanowiska = []
+    for zrodlo, pole in zip(a.zrodlo, pola):
+        nazwa, kamera = otworz(zrodlo, a.jakosc)
+        if kamera.isOpened():
+            stanowiska.append(Stanowisko(nazwa, kamera, pole, Path(zrodlo).is_file(), jest_klatka))
+        else:
+            kamera.release()
+            print(f"Nie mogę otworzyć kamery {zrodlo}, pomijam ją.", file=sys.stderr)
+    if not stanowiska:
+        sys.exit("Nie działa żadna kamera. Sprawdź --zrodlo i zgodę na kamerę w systemie.")
 
-    tlo = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=40, detectShadows=True)
-
+    podglad = a.strona or not a.bez_okna
+    wysokosc = WYSOKOSC_PANELU if len(stanowiska) > 1 else None
     strona = Strona(a.port) if a.strona else None
     if not a.bez_okna:
         cv2.namedWindow(OKNO)
 
-    pewne_balony = PewneBalony()
     start = time.monotonic()
-    ostatni_wpis = -a.co_ile
-    klatka_nr = 0
     try:
         while True:
-            ok, obraz = kamera.read()
-            if not ok:
-                print("Brak obrazu z kamery - koniec.", file=sys.stderr)
+            with jest_klatka:  # limit czasu, żeby klawisze działały też bez obrazu
+                jest_klatka.wait_for(lambda: any(s.klatka is not None for s in stanowiska), 0.1)
+            if not any(s.dziala or s.klatka is not None for s in stanowiska):
+                print("Żadna kamera nie daje obrazu - koniec.", file=sys.stderr)
                 break
-            klatka_nr += 1
-            wys, szer = obraz.shape[:2]
-            hsv = cv2.cvtColor(obraz, cv2.COLOR_BGR2HSV)
+            for s in stanowiska:
+                obraz = s.wez_klatke()
+                if obraz is not None:
+                    s.przetworz(obraz, model, a, time.monotonic() - start)
 
-            ruch = tlo.apply(cv2.GaussianBlur(obraz, (5, 5), 0))
-            uczy_sie = klatka_nr <= KLATKI_NA_START
-            ludzie = znajdz_ludzi(model, obraz, a.pewnosc)
-            min_pole = a.min_pole / 100 * wys * szer
-            balony, niepewne = pewne_balony.sprawdz(znajdz_balony(hsv, min_pole))
-            obiekty = rozpoznaj(ludzie, balony, niepewne, None if uczy_sie else ruch, min_pole)
-            pomiary = [(typ, kolor, round(kat_z_piksela(x + w / 2, szer, a.pole_widzenia), 1))
-                       for typ, kolor, (x, y, w, h) in obiekty]
-
-            # Jedna linia na obiekt; gdy pusto, jedna linia z "wykryto": false.
-            teraz = time.monotonic() - start
-            if not uczy_sie and teraz - ostatni_wpis >= a.co_ile:
-                ostatni_wpis = teraz
-                for typ, kolor, kat in pomiary or [(None, None, None)]:
-                    print(json.dumps({"t_ms": int(teraz * 1000), "zrodlo": "kamera", "typ": typ,
-                                      "kolor": kolor, "kat": kat, "wykryto": typ is not None}), flush=True)
-
-            if strona or not a.bez_okna:
-                czysty = obraz.copy()  # bez ramek, do zapisu zdjęcia
-                cv2.line(obraz, (szer // 2, 0), (szer // 2, wys), (120, 120, 120), 1)
-                for (typ, kolor, (x, y, w, h)), (_, _, kat) in zip(obiekty, pomiary):
-                    cv2.rectangle(obraz, (x, y), (x + w, y + h), KOLORY[typ], 2)
-                    podpis = f"{typ} {kolor}" if kolor else typ
-                    cv2.putText(obraz, f"{podpis} {kat:+.1f} st.", (x, max(20, y - 8)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, KOLORY[typ], 2)
-                if uczy_sie:
-                    napis = "ucze sie tla, nie wchodz w kadr"
-                else:
-                    napis = f"obiekty: {len(obiekty)}"
-                cv2.putText(obraz, napis, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-                if isinstance(kamera, KameraWiFi):
-                    cv2.putText(obraz, kamera.opis(), (10, wys - 12),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            if podglad:
+                calosc = np.hstack([s.panel(wysokosc) for s in stanowiska])
             if strona:
-                strona.pokaz(obraz)
+                strona.pokaz(calosc)
             if not a.bez_okna:
-                cv2.imshow(OKNO, obraz)
+                cv2.imshow(OKNO, calosc)
                 klawisz = cv2.waitKey(1) & 0xFF
                 if klawisz == ord("q"):
                     break
                 if klawisz == ord("s"):
                     ZDJECIA.mkdir(exist_ok=True)
-                    plik = ZDJECIA / time.strftime("%Y%m%d_%H%M%S.png")
-                    cv2.imwrite(str(plik), czysty)
-                    print(f"Zapisano {plik}", file=sys.stderr)
+                    for s in stanowiska:
+                        if s.czysty is not None:
+                            plik = ZDJECIA / f"{time.strftime('%Y%m%d_%H%M%S')}_{Path(s.nazwa).stem}.png"
+                            cv2.imwrite(str(plik), s.czysty)
+                            print(f"Zapisano {plik}", file=sys.stderr)
     except KeyboardInterrupt:
         pass
     finally:
-        kamera.release()
+        for s in stanowiska:
+            s.zamknij()
         if not a.bez_okna:
             cv2.destroyAllWindows()
 
