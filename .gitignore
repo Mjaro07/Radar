@@ -3,3 +3,4 @@ __pycache__/
 *.pt
 kopia_plytki/
 kamera_usb/build/
+zdjecia/
