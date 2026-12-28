@@ -12,16 +12,17 @@ Uruchomienie:
     python kamera.py --zrodlo usb             płytka XIAO ESP32S3 Sense przez USB
     python kamera.py --zrodlo wifi            ta sama płytka przez WiFi (najpierw ustaw_wifi.py)
     python kamera.py --zrodlo wifi:ADRES_IP   jak wyżej, gdy nazwa kamera1.local nie działa
-    python kamera.py --zrodlo wifi --strona   dodatkowo podgląd w przeglądarce na innym komputerze
+    python kamera.py --zrodlo wifi laptop --aplikacja --bez-okna
+                                              aplikacja w przeglądarce, także na telefonie
     python kamera.py --zrodlo 1               inna kamera
     python kamera.py --zrodlo http://IP/...   strumień z sieci
 Klawisze (kliknij najpierw okno z obrazem):
     s = zapisz zdjęcie z każdej kamery do folderu zdjecia,  q = koniec
+Każde pojawienie się obiektu trafia też do pliku dziennik.csv (otworzysz go w Excelu lub Numbers).
 """
 import argparse
-import base64
 import collections
-import hmac
+import csv
 import http.client
 import json
 import math
@@ -30,7 +31,7 @@ import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import webbrowser
 from pathlib import Path
 
 import cv2
@@ -39,11 +40,14 @@ import serial
 from serial.tools import list_ports
 from ultralytics import YOLO
 
+from aplikacja import Aplikacja, Radar
+
 OKNO = "Monitoring strefy"
 ZDJECIA = Path(__file__).parent / "zdjecia"
 PLIK_HASLA = Path(__file__).parent / "haslo_kamery.txt"  # poza GitHubem
 MAKS_SZEROKOSC = 1280  # większy obraz tylko spowalnia rozpoznawanie
 WYSOKOSC_PANELU = 480  # gdy kamer jest kilka
+DZIENNIK = Path(__file__).parent / "dziennik.csv"  # poza GitHubem
 KLATKI_NA_START = 30  # tyle klatek program uczy się pustego tła
 JADRO = np.ones((5, 5), np.uint8)
 KLASA_CZLOWIEK = 0  # numer klasy "person" w modelu YOLO
@@ -222,83 +226,6 @@ class KameraWiFi:
         self.koniec = True
 
 
-class Strona:
-    """Podgląd w przeglądarce, tylko po podaniu hasła (użytkownik: kamera)."""
-    HTML = ("<!doctype html><html lang=pl><meta charset=utf-8>"
-            "<meta name=viewport content='width=device-width'><title>Monitoring strefy</title>"
-            "<style>body{margin:0;background:#111;display:grid;place-items:center;height:100vh}"
-            "img{width:100vw;height:100vh;object-fit:contain}</style>"
-            "<img src=/obraz alt='Obraz z kamery'></html>").encode()
-
-    def __init__(self, port):
-        self.jpeg = None
-        self.nowa = threading.Condition()
-        strona = self
-        oczekiwane = "Basic " + base64.b64encode(f"kamera:{haslo_kamery()}".encode()).decode()
-
-        class Obsluga(BaseHTTPRequestHandler):
-            timeout = 10
-
-            def log_message(self, *_):
-                pass
-
-            def do_GET(self):
-                podane = self.headers.get("Authorization", "")
-                if not hmac.compare_digest(podane.encode(), oczekiwane.encode()):
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", 'Basic realm="Kamera"')
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                elif self.path == "/":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(strona.HTML)))
-                    self.end_headers()
-                    self.wfile.write(strona.HTML)
-                elif self.path == "/obraz":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=klatka")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.obraz()
-                else:
-                    self.send_error(404)
-
-            def obraz(self):
-                try:
-                    while True:
-                        with strona.nowa:
-                            if not strona.nowa.wait(timeout=10):
-                                return
-                            jpeg = strona.jpeg
-                        self.wfile.write(b"--klatka\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                         + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
-                except OSError:
-                    pass  # ktoś zamknął przeglądarkę
-
-        self.serwer = ThreadingHTTPServer(("", port), Obsluga)
-        self.serwer.daemon_threads = True
-        threading.Thread(target=self.serwer.serve_forever, daemon=True).start()
-        print(f"Podgląd: http://{adres_laptopa()}:{port}  użytkownik: kamera, "
-              f"hasło w pliku {PLIK_HASLA.name}", file=sys.stderr)
-
-    def pokaz(self, obraz):
-        jpeg = cv2.imencode(".jpg", obraz, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
-        with self.nowa:
-            self.jpeg = jpeg
-            self.nowa.notify_all()
-
-
-def adres_laptopa():
-    """Adres IP laptopa w sieci domowej (connect na UDP niczego nie wysyła)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
-            s.connect(("192.168.0.1", 9))
-            return s.getsockname()[0]
-        except OSError:
-            return "localhost"
-
-
 def nazwa_koloru(odcien, nasycenie):
     # Różowy ma prawie ten sam odcień co czerwony, tylko jest bledszy.
     if nasycenie < 140 and (odcien >= 151 or odcien <= 3):
@@ -383,6 +310,70 @@ class PewneBalony:
         return math.hypot(a[0] + a[2] / 2 - b[0] - b[2] / 2, a[1] + a[3] / 2 - b[1] - b[3] / 2)
 
 
+class Dziennik:
+    """Dopisuje do pliku CSV jeden wiersz na każde pojawienie się obiektu przed kamerą."""
+    NAGLOWEK = ["data", "godzina", "kamera", "typ", "kolor", "kat"]
+    MIN_CZAS = 0.5  # s; krótsze mignięcia pomijamy
+    MIN_KLATEK = 3
+    PRZERWA = 3.0  # s; po tak długim zniknięciu obiekt liczy się jako nowy
+    MAKS_SKOK = 20.0  # stopnie; dalej od ostatniego miejsca to już inny obiekt
+
+    def __init__(self, plik):
+        self.plik = Path(plik)
+        self.slady = []
+        self.licznik = 0  # wpisy od startu programu; po zmianie aplikacja wczytuje dziennik od nowa
+        self.ostatni_czlowiek = None  # dla alarmu w aplikacji
+
+    def dodaj(self, kamera, pomiary, teraz):
+        """pomiary to lista trójek (typ, kolor, kąt) z jednej klatki."""
+        self.slady = [s for s in self.slady if teraz - s["ostatnio"] <= self.PRZERWA]
+        wolne = [s for s in self.slady if s["kamera"] == kamera]
+        for typ, kolor, kat in pomiary:
+            pasujace = [s for s in wolne if (s["typ"], s["kolor"]) == (typ, kolor)
+                        and abs(s["kat"] - kat) <= self.MAKS_SKOK]
+            if pasujace:
+                slad = min(pasujace, key=lambda s: abs(s["kat"] - kat))
+                wolne.remove(slad)
+            else:
+                slad = {"kamera": kamera, "typ": typ, "kolor": kolor, "od": teraz, "klatek": 0,
+                        "kiedy": time.localtime(), "kat_na_start": kat, "zapisany": False}
+                self.slady.append(slad)
+            slad.update(kat=kat, ostatnio=teraz, klatek=slad["klatek"] + 1)
+            if (not slad["zapisany"] and slad["klatek"] >= self.MIN_KLATEK
+                    and teraz - slad["od"] >= self.MIN_CZAS):
+                slad["zapisany"] = True
+                self._zapisz(slad)
+
+    def _zapisz(self, s):
+        # Średnik i przecinek w liczbach, bo tak czyta je polski Excel.
+        wiersz = [time.strftime("%Y-%m-%d", s["kiedy"]), time.strftime("%H:%M:%S", s["kiedy"]),
+                  s["kamera"], s["typ"], s["kolor"] or "", f"{s['kat_na_start']:.1f}".replace(".", ",")]
+        try:
+            with self.plik.open("a", newline="", encoding="utf-8") as f:
+                pisarz = csv.writer(f, delimiter=";")
+                if f.tell() == 0:
+                    pisarz.writerow(self.NAGLOWEK)
+                pisarz.writerow(wiersz)
+        except OSError as blad:
+            print(f"Nie mogę zapisać dziennika: {blad}", file=sys.stderr)
+        self.licznik += 1
+        if s["typ"] == "czlowiek":
+            self.ostatni_czlowiek = {"nr": time.time_ns() // 1_000_000, "kamera": s["kamera"], "godzina": wiersz[1]}
+
+    def dzien(self, data):
+        """Wpisy z jednego dnia i lista wszystkich dni, dla aplikacji."""
+        wpisy, dni, dzisiaj = [], set(), time.strftime("%Y-%m-%d")
+        if self.plik.exists():
+            with self.plik.open(newline="", encoding="utf-8", errors="replace") as f:
+                for w in csv.DictReader(f, delimiter=";"):
+                    if not all(w.get(pole) for pole in ("data", "godzina", "kamera", "typ", "kat")):
+                        continue  # wiersz popsuty przy ręcznej edycji
+                    dni.add(w["data"])
+                    if w["data"] == data:
+                        wpisy.append({pole: w.get(pole) for pole in self.NAGLOWEK})
+        return {"dzien": data, "dzisiaj": dzisiaj, "dni": sorted(dni | {dzisiaj, data}, reverse=True), "wpisy": wpisy}
+
+
 def znajdz_ludzi(model, obraz, pewnosc):
     """Zwraca listę prostokątów (x, y, szer, wys) z ludźmi."""
     wynik = model.predict(obraz, classes=[KLASA_CZLOWIEK], conf=pewnosc, verbose=False)[0]
@@ -443,6 +434,7 @@ class Stanowisko:
         self.brak_obrazu = False
         self.koniec = False
         self.czysty = self.podglad = None
+        self.pomiary = []
         self.watek = threading.Thread(target=self._czytaj, daemon=True)
         self.watek.start()
 
@@ -472,30 +464,40 @@ class Stanowisko:
             obraz = cv2.resize(obraz, (MAKS_SZEROKOSC, wys), interpolation=cv2.INTER_AREA)
         return obraz
 
-    def przetworz(self, obraz, model, a, teraz):
-        """Rozpoznaje obiekty w klatce, wypisuje pomiary i rysuje podgląd."""
+    def przetworz(self, obraz, model, a, teraz, dziennik, monitoring):
+        """Rozpoznaje obiekty w klatce, wypisuje pomiary i rysuje podgląd.
+
+        Przy wyłączonym monitoringu tylko pokazuje obraz i dalej uczy się tła.
+        """
         self.klatka_nr += 1
         wys, szer = obraz.shape[:2]
         hsv = cv2.cvtColor(obraz, cv2.COLOR_BGR2HSV)
 
         ruch = self.tlo.apply(cv2.GaussianBlur(obraz, (5, 5), 0))
         uczy_sie = self.klatka_nr <= KLATKI_NA_START
-        ludzie = znajdz_ludzi(model, obraz, a.pewnosc)
-        min_pole = a.min_pole / 100 * wys * szer
-        balony, niepewne = self.pewne_balony.sprawdz(znajdz_balony(hsv, min_pole))
-        obiekty = rozpoznaj(ludzie, balony, niepewne, None if uczy_sie else ruch, min_pole)
+        obiekty = []
+        if monitoring:
+            ludzie = znajdz_ludzi(model, obraz, a.pewnosc)
+            min_pole = a.min_pole / 100 * wys * szer
+            balony, niepewne = self.pewne_balony.sprawdz(znajdz_balony(hsv, min_pole))
+            obiekty = rozpoznaj(ludzie, balony, niepewne, None if uczy_sie else ruch, min_pole)
         pomiary = [(typ, kolor, round(kat_z_piksela(x + w / 2, szer, self.pole_widzenia), 1))
                    for typ, kolor, (x, y, w, h) in obiekty]
+        self.pomiary = pomiary
+        zapisuj = monitoring and not uczy_sie
+
+        if zapisuj:
+            dziennik.dodaj(self.nazwa, pomiary, teraz)
 
         # Jedna linia na obiekt; gdy pusto, jedna linia z "wykryto": false.
-        if not uczy_sie and teraz - self.ostatni_wpis >= a.co_ile:
+        if zapisuj and teraz - self.ostatni_wpis >= a.co_ile:
             self.ostatni_wpis = teraz
             for typ, kolor, kat in pomiary or [(None, None, None)]:
                 print(json.dumps({"t_ms": int(teraz * 1000), "zrodlo": "kamera", "kamera": self.nazwa,
                                   "typ": typ, "kolor": kolor, "kat": kat, "wykryto": typ is not None}),
                       flush=True)
 
-        if not a.strona and a.bez_okna:
+        if not a.aplikacja and a.bez_okna:
             return
         self.czysty = obraz.copy()  # bez ramek, do zapisu zdjęcia
         cv2.line(obraz, (szer // 2, 0), (szer // 2, wys), (120, 120, 120), 1)
@@ -504,7 +506,8 @@ class Stanowisko:
             podpis = f"{typ} {kolor}" if kolor else typ
             cv2.putText(obraz, f"{podpis} {kat:+.1f} st.", (x, max(20, y - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7 * wys / 480, KOLORY[typ], 2)
-        self.napis = "ucze sie tla, nie wchodz w kadr" if uczy_sie else f"obiekty: {len(obiekty)}"
+        self.napis = ("monitoring wylaczony" if not monitoring else
+                      "ucze sie tla, nie wchodz w kadr" if uczy_sie else f"obiekty: {len(obiekty)}")
         self.podglad = obraz
 
     def panel(self, wysokosc=None):
@@ -524,12 +527,31 @@ class Stanowisko:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, kolor, 2)
         return obraz
 
+    def stan(self):
+        """To, co aplikacja pokazuje pod obrazem."""
+        return {"nazwa": self.nazwa, "brak_obrazu": self.brak_obrazu, "uczy_sie": self.klatka_nr <= KLATKI_NA_START,
+                "obiekty": [] if self.brak_obrazu else
+                [{"typ": typ, "kolor": kolor, "kat": kat} for typ, kolor, kat in self.pomiary]}
+
     def zamknij(self):
         with self.jest_klatka:
             self.koniec = True
             self.jest_klatka.notify_all()
         self.watek.join(timeout=2)  # nie zamykamy kamery w trakcie czytania
         self.kamera.release()
+
+
+def zapisz_zdjecia(stanowiska):
+    """Zapisuje ostatni obraz z każdej kamery. Zwraca nazwy plików."""
+    ZDJECIA.mkdir(exist_ok=True)
+    pliki = []
+    for s in stanowiska:
+        if s.czysty is not None:
+            plik = ZDJECIA / f"{time.strftime('%Y%m%d_%H%M%S')}_{Path(s.nazwa).stem}.png"
+            if cv2.imwrite(str(plik), s.czysty):
+                pliki.append(plik.name)
+                print(f"Zapisano {plik}", file=sys.stderr)
+    return pliki
 
 
 def main():
@@ -548,8 +570,11 @@ def main():
     p.add_argument("--bez-okna", action="store_true", help="tylko dane, bez podglądu")
     p.add_argument("--jakosc", type=int, default=20,
                    help="kompresja obrazu przez WiFi, 8-40: więcej = szybciej, ale gorszy obraz")
-    p.add_argument("--strona", action="store_true", help="podgląd w przeglądarce w sieci domowej")
-    p.add_argument("--port", type=int, default=8000, help="port strony z podglądem")
+    p.add_argument("--aplikacja", "--strona", action="store_true",
+                   help="aplikacja w przeglądarce, dostępna w sieci domowej")
+    p.add_argument("--port", type=int, default=8000, help="port aplikacji")
+    p.add_argument("--radar", metavar="PORT_USB", help="port radaru do pokazania w aplikacji, np. /dev/cu.usbserial-10")
+    p.add_argument("--dziennik", default=DZIENNIK, help="plik CSV, do którego dopisywać wykrycia")
     a = p.parse_args()
     pola = a.pole_widzenia * len(a.zrodlo) if len(a.pole_widzenia) == 1 else a.pole_widzenia
     if len(pola) != len(a.zrodlo):
@@ -568,12 +593,21 @@ def main():
     if not stanowiska:
         sys.exit("Nie działa żadna kamera. Sprawdź --zrodlo i zgodę na kamerę w systemie.")
 
-    podglad = a.strona or not a.bez_okna
     wysokosc = WYSOKOSC_PANELU if len(stanowiska) > 1 else None
-    strona = Strona(a.port) if a.strona else None
+    dziennik = Dziennik(a.dziennik)
+    aplikacja = None
+    if a.aplikacja:
+        try:
+            aplikacja = Aplikacja(a.port, haslo_kamery(), stanowiska, dziennik, Radar(a.radar),
+                                  lambda: zapisz_zdjecia(stanowiska))
+        except OSError as blad:
+            sys.exit(f"Nie mogę uruchomić aplikacji na porcie {a.port} ({blad}). "
+                     "Może program już działa w innym terminalu?")
+        webbrowser.open(aplikacja.adres)
     if not a.bez_okna:
         cv2.namedWindow(OKNO)
 
+    pokazany_brak = [None] * len(stanowiska)
     start = time.monotonic()
     try:
         while True:
@@ -582,27 +616,22 @@ def main():
             if not any(s.dziala or s.klatka is not None for s in stanowiska):
                 print("Żadna kamera nie daje obrazu - koniec.", file=sys.stderr)
                 break
-            for s in stanowiska:
+            monitoring = aplikacja is None or aplikacja.monitoring
+            for nr, s in enumerate(stanowiska):
                 obraz = s.wez_klatke()
                 if obraz is not None:
-                    s.przetworz(obraz, model, a, time.monotonic() - start)
+                    s.przetworz(obraz, model, a, time.monotonic() - start, dziennik, monitoring)
+                if aplikacja and (obraz is not None or s.brak_obrazu != pokazany_brak[nr]):
+                    pokazany_brak[nr] = s.brak_obrazu
+                    aplikacja.pokaz(nr, s.panel())
 
-            if podglad:
-                calosc = np.hstack([s.panel(wysokosc) for s in stanowiska])
-            if strona:
-                strona.pokaz(calosc)
             if not a.bez_okna:
-                cv2.imshow(OKNO, calosc)
+                cv2.imshow(OKNO, np.hstack([s.panel(wysokosc) for s in stanowiska]))
                 klawisz = cv2.waitKey(1) & 0xFF
                 if klawisz == ord("q"):
                     break
                 if klawisz == ord("s"):
-                    ZDJECIA.mkdir(exist_ok=True)
-                    for s in stanowiska:
-                        if s.czysty is not None:
-                            plik = ZDJECIA / f"{time.strftime('%Y%m%d_%H%M%S')}_{Path(s.nazwa).stem}.png"
-                            cv2.imwrite(str(plik), s.czysty)
-                            print(f"Zapisano {plik}", file=sys.stderr)
+                    zapisz_zdjecia(stanowiska)
     except KeyboardInterrupt:
         pass
     finally:

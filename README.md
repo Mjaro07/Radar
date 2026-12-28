@@ -28,8 +28,18 @@ Przez USB, jeden JSON w jednej linii na kazdy pomiar:
 - `kolor` - tylko dla balonu, inaczej `null`
 - `kat` - liczony od srodka obrazu tej kamery, nie od radaru
 
-Obie kamery naraz, z podgladem w przegladarce:
+### Aplikacja w przegladarce
+```
+.venv/bin/python kamera.py --zrodlo wifi laptop --aplikacja --bez-okna
+```
 
-```
-.venv/bin/python kamera.py --zrodlo wifi laptop --strona
-```
+Otwiera sie sama na laptopie. Na telefonie lub innym komputerze w tym samym WiFi trzeba wpisac adres,
+ktory jest na dole strony. Uzytkownik: `kamera`, haslo: w pliku `haslo_kamery.txt` na laptopie.
+
+Ekran radaru dziala po dodaniu `--radar PORT_USB` (np. `--radar /dev/cu.usbserial-10`).
+Czyta format opisany wyzej, 115200 baud. Jeden port USB moze czytac tylko jeden program naraz.
+
+### Dziennik wykryc
+Kazde pojawienie sie obiektu to jeden wiersz w `dziennik.csv` (data, godzina, kamera, typ, kolor, kat).
+Pomijane sa migniecia krotsze niz 0,5 s. Obiekt, ktory zniknal na ponad 3 s, liczy sie jako nowy.
+Plik zostaje na laptopie, nie trafia na GitHuba.

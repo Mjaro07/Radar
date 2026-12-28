@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitoring strefy</title>
+<style>
+:root{color-scheme:light dark;
+  --tlo:light-dark(#eef1ee,#131816);--karta:light-dark(#fff,#1c2320);--tekst:light-dark(#18211d,#e6ece8);
+  --cichy:light-dark(#5a6861,#96a59d);--linia:light-dark(#d3dad5,#303a35);--akcent:light-dark(#0b6b4f,#5fd0a5);
+  --na-akcencie:light-dark(#fff,#0d1a15);--alarm:#b3201c}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--tlo);color:var(--tekst);font:16px/1.45 system-ui,sans-serif}
+header,main,footer{max-width:1240px;margin:auto;padding:0 16px}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-block:14px}
+h1{font-size:1.25rem;margin:0 auto 0 0}
+h2{font-size:1rem;margin:0}
+button,select{font:inherit;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--linia);
+  background:var(--karta);color:var(--tekst)}
+button{cursor:pointer}
+button:hover{border-color:var(--akcent)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--akcent);outline-offset:2px}
+button.glowny{background:var(--akcent);border-color:var(--akcent);color:var(--na-akcencie)}
+#alarm,#brak{position:sticky;top:0;z-index:2;color:#fff;background:var(--alarm);padding:10px 16px;
+  display:flex;gap:12px;align-items:center;justify-content:center;font-weight:600}
+#brak{background:#4a4f4c}
+#alarm button{background:#fff;color:#7d1411;border:0}
+main{display:grid;gap:16px;grid-template-columns:repeat(12,minmax(0,1fr))}
+section{background:var(--karta);border:1px solid var(--linia);border-radius:10px;padding:14px;min-width:0}
+.kamera{grid-column:span 6;padding:0;overflow:hidden}
+.kamera:only-child{grid-column:1/-1}
+#kamery{display:contents}
+.kamera img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#000}
+.kamera{position:relative}
+.zerwana img{opacity:.25}
+.napis{display:none;position:absolute;top:12px;left:12px;background:var(--alarm);color:#fff;padding:8px 14px;border-radius:8px;font-weight:600}
+.zerwana .napis{display:block}
+.podpis{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:12px 14px;min-height:52px}
+.podpis h2{margin-right:auto}
+.obiekt{display:inline-flex;gap:6px;align-items:center}
+.cichy{color:var(--cichy)}
+.kropka{width:12px;height:12px;border-radius:50%;flex:none;border:1px solid #0004;background:var(--k,#8b9690)}
+#radar{grid-column:span 5;align-self:start}#dzien{grid-column:span 7}
+#radar canvas{display:block;width:100%;aspect-ratio:2/1.08;margin-top:10px}
+.pasek{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.pasek h2{margin-right:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 10px 7px 0;border-bottom:1px solid var(--linia)}
+th{font-weight:500;color:var(--cichy);font-size:.9rem}
+.l{text-align:right}
+#kolory{display:flex;flex-wrap:wrap;gap:4px 16px;margin:12px 0 20px}
+#lista{max-height:340px;overflow:auto}
+#lista th{position:sticky;top:0;background:var(--karta)}
+footer{padding-block:18px;color:var(--cichy);font-size:.9rem}
+#dymek{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--tekst);color:var(--tlo);
+  padding:10px 16px;border-radius:8px;max-width:90vw}
+@media(max-width:820px){.kamera,#radar,#dzien{grid-column:1/-1}h1{flex-basis:100%}header button{flex:1}}
+</style>
+</head>
+<body>
+<div id="alarm" role="alert" hidden><span></span><button>Rozumiem</button></div>
+<div id="brak" role="status" hidden>Brak połączenia z programem na laptopie. Próbuję ponownie.</div>
+<header>
+  <h1>Monitoring strefy</h1>
+  <button id="monitoring" class="glowny">Wyłącz monitoring</button>
+  <button id="zdjecie">Zrób zdjęcie</button>
+  <button id="dzwiek" aria-pressed="false">Włącz dźwięk alarmu</button>
+</header>
+<main>
+  <div id="kamery"></div>
+  <section id="radar"><div class="pasek"><h2>Radar</h2><span class="cichy" id="radar-opis"></span></div>
+    <canvas role="img" aria-label="Ekran radaru"></canvas></section>
+  <section id="dzien">
+    <div class="pasek"><h2>Wykrycia</h2><select id="data" aria-label="Dzień"></select></div>
+    <table><thead><tr><th>Kamera</th><th class="l">Ludzie</th><th class="l">Balony</th><th class="l">Inne</th></tr></thead>
+      <tbody id="suma"></tbody></table>
+    <div id="kolory"></div>
+    <div class="pasek"><h2>Dziennik</h2><button id="czysc">Wyczyść widok</button></div>
+    <div id="lista" tabindex="0" aria-label="Dziennik wykryć"><table><thead><tr><th>Godzina</th><th>Kamera</th><th>Co</th><th class="l">Kąt</th></tr></thead>
+      <tbody id="wpisy"></tbody></table><p id="pusto" class="cichy"></p></div>
+  </section>
+</main>
+<footer>Na telefonie lub innym komputerze w tym samym WiFi wpisz: <b id="adres"></b></footer>
+<div id="dymek" role="status" hidden></div>
+
+<script>
+const B = location.origin, el = id => document.getElementById(id);
+const KAMERY = {plytka: "Płytka", laptop: "Laptop"};
+const TYPY = {czlowiek: "Człowiek", balon: "Balon", inny: "Inny obiekt"};
+const KOLORY = {czerwony: ["czerwony", "#d8322b"], pomaranczowy: ["pomarańczowy", "#ee8420"], zolty: ["żółty", "#f0c91d"],
+  zielony: ["zielony", "#2f9e4f"], niebieski: ["niebieski", "#2f6fd6"], fioletowy: ["fioletowy", "#8347c4"], rozowy: ["różowy", "#f08bb4"]};
+const kamera = n => KAMERY[n] || n.split("/").pop();
+const kat = k => (k > 0 ? "+" : k < 0 ? "−" : "") + Math.abs(k).toFixed(1).replace(".", ",") + "°";
+
+function wezel(tag, tekst, klasa) {
+  const w = document.createElement(tag);
+  if (tekst !== undefined) w.textContent = tekst;
+  if (klasa) w.className = klasa;
+  return w;
+}
+function obiekt(typ, kolor, dopisek = "") {
+  const w = wezel("span", undefined, "obiekt");
+  if (KOLORY[kolor]) { const k = wezel("span", undefined, "kropka"); k.style.setProperty("--k", KOLORY[kolor][1]); w.append(k); }
+  w.append([TYPY[typ] || typ, KOLORY[kolor]?.[0], dopisek].filter(Boolean).join(" "));
+  return w;
+}
+let zegarDymka;
+function dymek(tekst) {
+  el("dymek").textContent = tekst; el("dymek").hidden = false;
+  clearTimeout(zegarDymka); zegarDymka = setTimeout(() => el("dymek").hidden = true, 4000);
+}
+async function pobierz(sciezka, opcje) {
+  const o = await fetch(B + sciezka, {signal: AbortSignal.timeout(5000), ...opcje});
+  if (!o.ok) throw new Error(o.status);
+  return o.json();
+}
+const wyslij = s => pobierz(s, {method: "POST", headers: {"X-Aplikacja": "1"}});
+
+/* --- kamery --- */
+let polaczony = true;
+function rysujKamery(kamery) {
+  if (el("kamery").children.length !== kamery.length) {
+    el("kamery").replaceChildren(...kamery.map((k, nr) => {
+      const s = wezel("section", undefined, "kamera"), i = wezel("img"), p = wezel("div", undefined, "podpis");
+      i.src = `/obraz/${nr}?${Date.now()}`; i.alt = "Obraz z kamery " + kamera(k.nazwa);
+      p.append(wezel("h2", kamera(k.nazwa)), wezel("div", undefined, "podpis-obiekty"));
+      s.append(i, wezel("div", "Brak obrazu z kamery", "napis"), p); return s;
+    }));
+  }
+  kamery.forEach((k, nr) => {
+    const p = el("kamery").children[nr].querySelector(".podpis-obiekty");
+    el("kamery").children[nr].classList.toggle("zerwana", k.brak_obrazu);
+    p.style.cssText = "display:flex;flex-wrap:wrap;gap:4px 14px";
+    const info = k.brak_obrazu ? "Brak obrazu" : !stan.monitoring ? "Monitoring wyłączony"
+      : k.uczy_sie ? "Uczę się tła, odsuń się z kadru" : "Nic nie widać";
+    p.replaceChildren(...(k.obiekty.length ? k.obiekty.map(o => obiekt(o.typ, o.kolor, kat(o.kat))) : [wezel("span", info, "cichy")]));
+  });
+}
+
+/* --- radar --- */
+function rysujRadar(r) {
+  el("radar-opis").textContent = r.polaczony ? `kąt ${kat(r.kat)}` : "Niepodłączony";
+  const c = document.querySelector("canvas"), g = c.getContext("2d"), d = devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight, x = w / 2, y = h - 22, R = Math.min(w / 2 - 30, h - 44);
+  c.width = w * d; c.height = h * d; g.scale(d, d);
+  const st = getComputedStyle(document.body), cichy = st.getPropertyValue("color");
+  const zasieg = Math.max(400, ...r.punkty.map(p => Math.ceil(p.cm / 100) * 100));
+  const gdzie = (k, cm) => { const a = k * Math.PI / 180, o = cm / zasieg * R; return [x + Math.sin(a) * o, y - Math.cos(a) * o]; };
+  g.strokeStyle = g.fillStyle = cichy; g.font = "12px system-ui"; g.globalAlpha = .3; g.lineWidth = 1;
+  for (let i = 1; i <= 4; i++) { g.beginPath(); g.arc(x, y, R * i / 4, Math.PI, 0); g.stroke(); }
+  for (const k of [-90, -45, 0, 45, 90]) { g.beginPath(); g.moveTo(x, y); g.lineTo(...gdzie(k, zasieg)); g.stroke(); }
+  g.globalAlpha = .75; g.textAlign = "center";
+  for (let i = 1; i <= 4; i++) g.fillText(zasieg * i / 400 + " m", x + R * i / 4, y + 15);
+  for (const k of [-45, 0, 45]) { const [a, b] = gdzie(k, zasieg * 1.07); g.fillText(kat(k).replace(",0", ""), a, b); }
+  if (r.polaczony) {
+    g.globalAlpha = 1; g.strokeStyle = "#1f9d74"; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(...gdzie(r.kat, zasieg)); g.stroke();
+  }
+  g.fillStyle = "#d8322b";
+  for (const p of r.punkty) { g.globalAlpha = Math.max(.15, 1 - p.wiek); g.beginPath(); g.arc(...gdzie(p.kat, p.cm), 5, 0, 7); g.fill(); }
+}
+
+/* --- dziennik i statystyki --- */
+let dane = null, wybrany = null;  // wybrany = null oznacza dzisiaj
+const ukryte = () => Math.min(+(localStorage.getItem("ukryte-" + dane.dzien) || 0), dane.wpisy.length);
+async function wczytajDzien() {
+  try { dane = await pobierz("/dziennik" + (wybrany ? "?dzien=" + encodeURIComponent(wybrany) : "")); } catch { return false; }
+  el("data").replaceChildren(...dane.dni.map(d => new Option(d === dane.dzisiaj ? "Dzisiaj" : d.split("-").reverse().join("."), d, false, d === dane.dzien)));
+  const ile = (f) => dane.wpisy.filter(f).length;
+  const wiersz = (nazwa, f) => {
+    const w = wezel("tr"); w.append(wezel("td", nazwa));
+    for (const t of ["czlowiek", "balon", "inny"]) w.append(wezel("td", ile(x => x.typ === t && f(x)), "l"));
+    return w;
+  };
+  const nazwy = [...new Set(dane.wpisy.map(w => w.kamera))].sort();
+  el("suma").replaceChildren(...nazwy.map(n => wiersz(kamera(n), x => x.kamera === n)), wiersz("Razem", () => true));
+  el("kolory").replaceChildren(...Object.keys(KOLORY).filter(k => ile(x => x.kolor === k)).map(k => obiekt("balon", k, "– " + ile(x => x.kolor === k))));
+  rysujDziennik();
+  return true;
+}
+function rysujDziennik() {
+  const n = ukryte(), widoczne = dane.wpisy.slice(n).reverse().slice(0, 300);
+  el("wpisy").replaceChildren(...widoczne.map(w => {
+    const r = wezel("tr"), co = wezel("td"); co.append(obiekt(w.typ, w.kolor));
+    r.append(wezel("td", w.godzina), wezel("td", kamera(w.kamera)), co, wezel("td", kat(parseFloat(w.kat.replace(",", "."))), "l")); return r;
+  }));
+  el("pusto").textContent = widoczne.length ? "" : n ? "Widok wyczyszczony. Wpisy nadal są w pliku." : "W tym dniu nic nie wykryto.";
+  el("czysc").textContent = n ? "Pokaż wszystkie" : "Wyczyść widok";
+  el("czysc").disabled = !dane.wpisy.length;
+}
+el("data").onchange = () => { wybrany = el("data").value === dane.dzisiaj ? null : el("data").value; wczytajDzien(); };
+el("czysc").onclick = () => { localStorage.setItem("ukryte-" + dane.dzien, ukryte() ? 0 : dane.wpisy.length); rysujDziennik(); };
+
+/* --- alarm --- */
+let dzwiek = null, ostatniAlarm;
+function graj() {
+  if (!dzwiek) return;
+  dzwiek.resume();
+  for (let i = 0; i < 6; i++) {
+    const o = dzwiek.createOscillator(), g = dzwiek.createGain(), t = dzwiek.currentTime + i * .22;
+    o.frequency.value = i % 2 ? 660 : 880; g.gain.setValueAtTime(.25, t); g.gain.exponentialRampToValueAtTime(.001, t + .2);
+    o.connect(g).connect(dzwiek.destination); o.start(t); o.stop(t + .2);
+  }
+}
+el("dzwiek").onclick = () => {
+  if (dzwiek) { dzwiek.close(); dzwiek = null; } else { dzwiek = new AudioContext(); graj(); }
+  el("dzwiek").textContent = dzwiek ? "Wyłącz dźwięk alarmu" : "Włącz dźwięk alarmu";
+  el("dzwiek").setAttribute("aria-pressed", !!dzwiek);
+};
+function sprawdzAlarm(a) {
+  const nr = a ? a.nr : 0;
+  if (ostatniAlarm !== undefined && nr && nr !== ostatniAlarm) {
+    document.querySelector("#alarm span").textContent = `Człowiek! Kamera: ${kamera(a.kamera)}, godzina ${a.godzina}`;
+    el("alarm").hidden = false; graj();
+  }
+  ostatniAlarm = nr;
+}
+document.querySelector("#alarm button").onclick = () => el("alarm").hidden = true;
+
+/* --- przyciski --- */
+el("monitoring").onclick = async () => {
+  try { await wyslij(stan.monitoring ? "/monitoring/wylacz" : "/monitoring/wlacz"); await odswiez(); } catch { dymek("Nie udało się. Spróbuj jeszcze raz."); }
+};
+el("zdjecie").onclick = async () => {
+  try {
+    const {pliki} = await wyslij("/zdjecie");
+    dymek(pliki.length ? `Zapisano na laptopie, w folderze zdjecia: ${pliki.length === 1 ? "1 zdjęcie" : pliki.length + " zdjęcia"}` : "Nie ma jeszcze obrazu do zapisania.");
+  } catch { dymek("Nie udało się zrobić zdjęcia."); }
+};
+
+/* --- odświeżanie --- */
+let stan = null, wczytane = null;
+async function odswiez() {
+  try { stan = await pobierz("/stan"); } catch { polaczony = false; el("brak").hidden = false; return; }
+  if (!polaczony) { polaczony = true; el("kamery").replaceChildren(); wczytane = null; }  // program wrócił: obrazy od nowa
+  el("brak").hidden = true;
+  el("monitoring").textContent = stan.monitoring ? "Wyłącz monitoring" : "Włącz monitoring";
+  el("monitoring").classList.toggle("glowny", !stan.monitoring);
+  el("adres").textContent = stan.adres;
+  rysujKamery(stan.kamery); rysujRadar(stan.radar); sprawdzAlarm(stan.alarm);
+  const klucz = stan.wpisy + new Date().toDateString();
+  if (klucz !== wczytane && await wczytajDzien()) wczytane = klucz;
+}
+(async function petla() { try { await odswiez(); } finally { setTimeout(petla, 500); } })();
+</script>
+</body>
+</html>
