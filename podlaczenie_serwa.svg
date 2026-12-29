@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" font-family="Helvetica,Arial,sans-serif"><rect width="1200" height="820" fill="#fff"/>
+<text x="50" y="58" font-size="32" font-weight="700" fill="#1c2522" text-anchor="start">Dwa serwa MG90S → ESP32</text>
+<text x="50" y="90" font-size="19" font-weight="400" fill="#55625c" text-anchor="start">Podłączaj przy odłączonym kablu USB.</text>
+<rect x="800" y="130" width="300" height="540" rx="12" fill="#20302a"/><rect x="890" y="114" width="120" height="100" rx="4" fill="#b9c1bd"/><rect x="890" y="114" width="120" height="30" fill="#3a4a43"/><rect x="920" y="650" width="60" height="38" rx="5" fill="#b9c1bd" stroke="#6d7772"/>
+<text x="950" y="135" font-size="15" font-weight="400" fill="#fff" text-anchor="middle">antena</text>
+<text x="950" y="184" font-size="20" font-weight="700" fill="#1c2522" text-anchor="middle">ESP32</text>
+<text x="950" y="712" font-size="17" font-weight="400" fill="#1c2522" text-anchor="middle">USB do ładowarki 2 A</text>
+<path d="M275 235 H470 V270 H810" fill="none" stroke="#e8811a" stroke-width="8" stroke-linejoin="round"/><path d="M275 260 H440 V470 H810" fill="none" stroke="#d42a2a" stroke-width="8" stroke-linejoin="round"/><path d="M275 285 H410 V570 H810" fill="none" stroke="#7a4a24" stroke-width="8" stroke-linejoin="round"/><path d="M275 535 H500 V370 H810" fill="none" stroke="#e8811a" stroke-width="8" stroke-linejoin="round"/><path d="M275 560 H530 V470" fill="none" stroke="#d42a2a" stroke-width="8" stroke-linejoin="round"/><path d="M275 585 H560 V570" fill="none" stroke="#7a4a24" stroke-width="8" stroke-linejoin="round"/><circle cx="530" cy="470" r="10" fill="#d42a2a"/><circle cx="560" cy="570" r="10" fill="#7a4a24"/>
+<circle cx="820" cy="270" r="11" fill="#e8811a" stroke="#fff" stroke-width="3"/>
+<text x="845" y="278" font-size="26" font-weight="700" fill="#fff" text-anchor="start">18</text>
+<text x="845" y="302" font-size="16" font-weight="400" fill="#c3d0c9" text-anchor="start">albo D18, IO18, G18</text>
+<circle cx="820" cy="370" r="11" fill="#e8811a" stroke="#fff" stroke-width="3"/>
+<text x="845" y="378" font-size="26" font-weight="700" fill="#fff" text-anchor="start">21</text>
+<text x="845" y="402" font-size="16" font-weight="400" fill="#c3d0c9" text-anchor="start">albo D21, IO21, G21</text>
+<circle cx="820" cy="470" r="11" fill="#d42a2a" stroke="#fff" stroke-width="3"/>
+<text x="845" y="478" font-size="26" font-weight="700" fill="#fff" text-anchor="start">5V</text>
+<text x="845" y="502" font-size="16" font-weight="400" fill="#c3d0c9" text-anchor="start">albo VIN, 5Vin</text>
+<circle cx="820" cy="570" r="11" fill="#7a4a24" stroke="#fff" stroke-width="3"/>
+<text x="845" y="578" font-size="26" font-weight="700" fill="#fff" text-anchor="start">GND</text>
+<text x="845" y="602" font-size="16" font-weight="400" fill="#c3d0c9" text-anchor="start">albo G</text>
+<text x="590" y="256" font-size="20" font-weight="700" fill="#e8811a" text-anchor="start">pomarańczowy</text>
+<text x="590" y="298" font-size="17" font-weight="400" fill="#1c2522" text-anchor="start">sygnał dolnego serwa</text>
+<text x="590" y="356" font-size="20" font-weight="700" fill="#e8811a" text-anchor="start">pomarańczowy</text>
+<text x="590" y="398" font-size="17" font-weight="400" fill="#1c2522" text-anchor="start">sygnał górnego serwa</text>
+<text x="590" y="456" font-size="20" font-weight="700" fill="#d42a2a" text-anchor="start">czerwone razem</text>
+<text x="590" y="498" font-size="17" font-weight="400" fill="#1c2522" text-anchor="start">prąd, nie 3V3!</text>
+<text x="590" y="556" font-size="20" font-weight="700" fill="#7a4a24" text-anchor="start">brązowe razem</text>
+<text x="590" y="598" font-size="17" font-weight="400" fill="#1c2522" text-anchor="start">masa</text>
+<g transform="translate(0,-100)"><rect x="60" y="300" width="215" height="120" rx="6" fill="#2f6fb5"/><rect x="36" y="322" width="263" height="16" rx="3" fill="#255a94"/><circle cx="112" cy="285" r="22" fill="#255a94"/><rect x="102" y="252" width="20" height="24" fill="#d9b84a"/><rect x="62" y="240" width="100" height="13" rx="6" fill="#f3f3f3" stroke="#888"/><rect x="318" y="321" width="52" height="78" rx="4" fill="#2b2b2b"/></g>
+<text x="167" y="280" font-size="24" font-weight="700" fill="#fff" text-anchor="middle">MG90S</text>
+<text x="60" y="346" font-size="18" font-weight="700" fill="#1c2522" text-anchor="start">dolne: w lewo i w prawo</text>
+<g transform="translate(0,200)"><rect x="60" y="300" width="215" height="120" rx="6" fill="#2f6fb5"/><rect x="36" y="322" width="263" height="16" rx="3" fill="#255a94"/><circle cx="112" cy="285" r="22" fill="#255a94"/><rect x="102" y="252" width="20" height="24" fill="#d9b84a"/><rect x="62" y="240" width="100" height="13" rx="6" fill="#f3f3f3" stroke="#888"/><rect x="318" y="321" width="52" height="78" rx="4" fill="#2b2b2b"/></g>
+<text x="167" y="580" font-size="24" font-weight="700" fill="#fff" text-anchor="middle">MG90S</text>
+<text x="60" y="646" font-size="18" font-weight="700" fill="#1c2522" text-anchor="start">górne: w górę i w dół</text>
+<text x="50" y="755" font-size="20" font-weight="700" fill="#b3201c" text-anchor="start">Szukaj napisów na płytce. Na każdej płytce te piny są w innym miejscu.</text>
+<text x="50" y="787" font-size="18" font-weight="400" fill="#1c2522" text-anchor="start">Nie zamień 5V z GND, bo serwa mogą się spalić.</text>
+</svg>

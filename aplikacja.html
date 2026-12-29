@@ -42,7 +42,8 @@ section{background:var(--karta);border:1px solid var(--linia);border-radius:10px
 .obiekt{display:inline-flex;gap:6px;align-items:center}
 .cichy{color:var(--cichy)}
 .kropka{width:12px;height:12px;border-radius:50%;flex:none;border:1px solid #0004;background:var(--k,#8b9690)}
-#oznaczanie{grid-column:1/-1}#oznaczanie .pasek{margin:0}#oznaczanie .pasek h2{margin-right:0}
+#oznaczanie,#strzalka{grid-column:1/-1}#strzalka summary{cursor:pointer;margin-top:10px}#strzalka details .pasek{margin:10px 0 0}
+#oznaczanie .pasek{margin:0}#oznaczanie .pasek h2{margin-right:0}
 #radar{grid-column:span 5;align-self:start}#dzien{grid-column:span 7}
 #radar canvas{display:block;width:100%;aspect-ratio:2/1.08;margin-top:10px}
 .pasek{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
@@ -74,6 +75,15 @@ footer{padding-block:18px;color:var(--cichy);font-size:.9rem}
   <section id="oznaczanie"><div class="pasek"><h2 id="oznacz-tytul">Oznaczaj balony</h2>
     <select id="oznacz" aria-labelledby="oznacz-tytul"><option value="brak">Wyłączone</option></select>
     <span id="oznacz-opis" role="status"></span></div></section>
+  <section id="strzalka" hidden><h2>Strzałka</h2><span id="strzalka-opis" role="status"></span>
+    <details><summary>Ustawianie strzałki</summary>
+      <p class="cichy">Najpierw naciśnij „Prosto” i załóż głowicę i strzałkę tak, żeby pokazywała mniej więcej tam, gdzie patrzy kamera, i była pozioma. Potem naciśnij „Kalibruj z balonem”, stań 1,5–2 m przed kamerą i trzymaj jeden balon dokładnie tam, gdzie pokazuje strzałka. Gdy strzałka przeskoczy, przenieś balon za nią, także wyżej lub niżej. Są trzy pozycje.</p>
+      <div class="pasek"><button id="kalibruj" class="glowny" data-s="kalibruj">Kalibruj z balonem</button><span id="kalibracja-opis" role="status"></span></div>
+      <p class="cichy">Możesz też ustawić ją ręcznie. Naciśnij „Prosto”. Strzałka ma pokazywać dokładnie tam, gdzie patrzy kamera. Jeśli nie, popraw środek. Potem naciśnij „W prawo”: jeśli obróci się w lewo, patrząc od strony kamery, odwróć kierunek. Tak samo sprawdź „W górę”.</p>
+      <div class="pasek"><button data-s="test/-30">W lewo</button><button data-s="test/0">Prosto</button><button data-s="test/30">W prawo</button><button data-s="test-pion/20">W górę</button><button data-s="test-pion/-15">W dół</button></div>
+      <div class="pasek"><button data-s="srodek/-2">Środek −2°</button><button data-s="srodek/2">Środek +2°</button><button data-s="odwroc">Odwróć kierunek</button><span id="strzalka-ustawienia" class="cichy"></span></div>
+      <div class="pasek"><button data-s="srodek-pion/-2">Pion −2°</button><button data-s="srodek-pion/2">Pion +2°</button><button data-s="odwroc-pion">Odwróć pion</button><span id="strzalka-ustawienia-pion" class="cichy"></span></div>
+    </details></section>
   <section id="radar"><div class="pasek"><h2>Radar</h2><span class="cichy" id="radar-opis"></span></div>
     <canvas role="img" aria-label="Ekran radaru"></canvas></section>
   <section id="dzien">
@@ -159,6 +169,23 @@ el("oznacz").onchange = async () => {
   const wybor = el("oznacz").value; el("oznacz").blur();
   try { await wyslij("/oznacz/" + wybor); await odswiez(); } catch { dymek("Nie udało się. Spróbuj jeszcze raz."); }
 };
+
+/* --- strzałka na serwach --- */
+const ustawieniaOsi = (srodek, skala) => `Środek: ${kat(srodek)}, kierunek ${skala < 0 ? "odwrócony" : "zwykły"}, skala ${String(Math.abs(skala)).replace(".", ",")}`;
+function rysujStrzalke(s) {
+  el("strzalka").hidden = !s;
+  if (!s) return;
+  const tekst = !s.polaczona ? `Niepodłączona: ${s.blad}` : s.napis + (s.napis === "Pokazuje balon" || s.napis === "Test" ? `, poziom ${kat(s.kat)}, pion ${kat(s.pion)}` : "");
+  if (el("strzalka-opis").textContent !== tekst) el("strzalka-opis").textContent = tekst;
+  el("strzalka-ustawienia").textContent = ustawieniaOsi(s.srodek, s.skala);
+  el("strzalka-ustawienia-pion").textContent = ustawieniaOsi(s.srodek_pion, s.skala_pion);
+  el("kalibruj").textContent = s.kalibruje ? "Przerwij kalibrację" : "Kalibruj z balonem";
+  el("kalibruj").dataset.s = s.kalibruje ? "przerwij" : "kalibruj";
+  if (el("kalibracja-opis").textContent !== (s.kalibruje ? s.napis : s.komunikat)) el("kalibracja-opis").textContent = s.kalibruje ? s.napis : s.komunikat;
+}
+document.querySelectorAll("[data-s]").forEach(b => b.onclick = async () => {
+  try { await wyslij("/strzalka/" + b.dataset.s); await odswiez(); } catch { dymek("Nie udało się. Spróbuj jeszcze raz."); }
+});
 
 /* --- radar --- */
 function rysujRadar(r) {
@@ -260,7 +287,7 @@ async function odswiez() {
   el("monitoring").textContent = stan.monitoring ? "Wyłącz monitoring" : "Włącz monitoring";
   el("monitoring").classList.toggle("glowny", !stan.monitoring);
   el("adres").textContent = stan.adres;
-  rysujKamery(stan.kamery); rysujOznaczanie(); rysujRadar(stan.radar); sprawdzAlarm(stan.alarm);
+  rysujKamery(stan.kamery); rysujOznaczanie(); rysujStrzalke(stan.strzalka); rysujRadar(stan.radar); sprawdzAlarm(stan.alarm);
   const klucz = stan.wpisy + new Date().toDateString();
   if (klucz !== wczytane && await wczytajDzien()) wczytane = klucz;
 }

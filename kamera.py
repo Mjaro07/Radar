@@ -14,6 +14,8 @@ Uruchomienie:
     python kamera.py --zrodlo wifi:ADRES_IP   jak wyżej, gdy nazwa kamera1.local nie działa
     python kamera.py --zrodlo wifi laptop --aplikacja --bez-okna
                                               aplikacja w przeglądarce, także na telefonie
+    python kamera.py --zrodlo wifi --aplikacja --bez-okna --strzalka wifi
+                                              dodatkowo strzałka na dwóch serwach, opis w README.md
     python kamera.py --zrodlo 1               inna kamera
     python kamera.py --zrodlo http://IP/...   strumień z sieci
 Klawisze (kliknij najpierw okno z obrazem):
@@ -41,6 +43,7 @@ from serial.tools import list_ports
 from ultralytics import YOLO
 
 from aplikacja import Aplikacja, Radar
+from strzalka import Strzalka, czy_strzalka, port_strzalki
 
 OKNO = "Monitoring strefy"
 ZDJECIA = Path(__file__).parent / "zdjecia"
@@ -64,6 +67,8 @@ class KameraUSB:
 
     def __init__(self):
         porty = [p.device for p in list_ports.comports() if p.vid == self.VID_ESPRESSIF]
+        if len(porty) > 1:  # strzałka ma taki sam układ USB
+            porty = [p for p in porty if not czy_strzalka(p)]
         self.port = None
         if porty:
             try:
@@ -110,6 +115,12 @@ def kat_z_piksela(x, szerokosc, pole_widzenia):
     """Zamienia położenie w poziomie (piksele) na kąt w stopniach."""
     ogniskowa = (szerokosc / 2) / math.tan(math.radians(pole_widzenia / 2))
     return math.degrees(math.atan((x - szerokosc / 2) / ogniskowa))
+
+
+def pion_z_piksela(x, y, szerokosc, wysokosc, pole_widzenia):
+    """Kąt w pionie: 0 = na wysokości kamery, plus = w górę. Zakłada, że kamera stoi poziomo."""
+    ogniskowa = (szerokosc / 2) / math.tan(math.radians(pole_widzenia / 2))
+    return math.degrees(math.atan2(wysokosc / 2 - y, math.hypot(ogniskowa, x - szerokosc / 2)))
 
 
 def najwiekszy_obiekt(maska, min_pole):
@@ -449,8 +460,9 @@ class Stanowisko:
     Klatki czyta osobny wątek, żeby zacięcie jednej kamery nie zatrzymywało drugiej.
     """
 
-    def __init__(self, nazwa, kamera, pole_widzenia, plik, jest_klatka):
+    def __init__(self, nazwa, kamera, pole_widzenia, plik, jest_klatka, odwrocona=False):
         self.nazwa, self.kamera, self.pole_widzenia = nazwa, kamera, pole_widzenia
+        self.odwrocona = odwrocona  # kamera zamontowana do góry nogami
         self.plik = plik  # z pliku wideo bierzemy każdą klatkę, z kamery tylko najnowszą
         self.jest_klatka = jest_klatka  # wspólne dla wszystkich kamer
         self.tlo = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=40, detectShadows=True)
@@ -462,7 +474,8 @@ class Stanowisko:
         self.brak_obrazu = False
         self.koniec = False
         self.czysty = self.podglad = None
-        self.pomiary = []
+        self.pomiary = []  # (typ, kolor, kąt)
+        self.piony = []  # kąty w pionie, w tej samej kolejności
         self.watek = threading.Thread(target=self._czytaj, daemon=True)
         self.watek.start()
 
@@ -490,6 +503,8 @@ class Stanowisko:
         if obraz is not None and obraz.shape[1] > MAKS_SZEROKOSC:
             wys = round(obraz.shape[0] * MAKS_SZEROKOSC / obraz.shape[1])
             obraz = cv2.resize(obraz, (MAKS_SZEROKOSC, wys), interpolation=cv2.INTER_AREA)
+        if obraz is not None and self.odwrocona:
+            obraz = cv2.rotate(obraz, cv2.ROTATE_180)
         return obraz
 
     def przetworz(self, obraz, model, a, teraz, dziennik, monitoring, oznaczany=None):
@@ -513,6 +528,8 @@ class Stanowisko:
         pomiary = [(typ, kolor, round(kat_z_piksela(x + w / 2, szer, self.pole_widzenia), 1))
                    for typ, kolor, (x, y, w, h) in obiekty]
         self.pomiary = pomiary
+        self.piony = [round(pion_z_piksela(x + w / 2, y + h / 2, szer, wys, self.pole_widzenia), 1)
+                      for _, _, (x, y, w, h) in obiekty]
         zapisuj = monitoring and not uczy_sie
 
         if zapisuj:
@@ -632,11 +649,21 @@ def main():
                    help="aplikacja w przeglądarce, dostępna w sieci domowej")
     p.add_argument("--port", type=int, default=8000, help="port aplikacji")
     p.add_argument("--radar", metavar="PORT_USB", help="port radaru do pokazania w aplikacji, np. /dev/cu.usbserial-10")
+    p.add_argument("--strzalka", metavar="ADRES",
+                   help="strzałka na serwach: wifi, wifi:ADRES_IP, usb albo port USB; wymaga --aplikacja")
+    p.add_argument("--strzalka-kamera", default="plytka", help="kamera, przy której stoi strzałka: plytka albo laptop")
+    p.add_argument("--obroc-plytke", action="store_true",
+                   help="obróć obraz z płytki o 180 stopni; potrzebne w obudowie, gdzie kabel kamery idzie od dołu")
     p.add_argument("--dziennik", default=DZIENNIK, help="plik CSV, do którego dopisywać wykrycia")
     a = p.parse_args()
     pola = a.pole_widzenia * len(a.zrodlo) if len(a.pole_widzenia) == 1 else a.pole_widzenia
     if len(pola) != len(a.zrodlo):
         p.error("--pole-widzenia: podaj jedną liczbę albo tyle, ile jest kamer")
+
+    if a.strzalka and not a.aplikacja:
+        p.error("--strzalka działa tylko razem z --aplikacja, bo tam wybiera się kolor")
+    if a.strzalka == "usb":
+        a.strzalka = port_strzalki()
 
     model = YOLO(a.model)
     jest_klatka = threading.Condition()
@@ -644,7 +671,8 @@ def main():
     for zrodlo, pole in zip(a.zrodlo, pola):
         nazwa, kamera = otworz(zrodlo, a.jakosc)
         if kamera.isOpened():
-            stanowiska.append(Stanowisko(nazwa, kamera, pole, Path(zrodlo).is_file(), jest_klatka))
+            stanowiska.append(Stanowisko(nazwa, kamera, pole, Path(zrodlo).is_file(), jest_klatka,
+                                         a.obroc_plytke and nazwa == "plytka"))
         else:
             kamera.release()
             print(f"Nie mogę otworzyć kamery {zrodlo}, pomijam ją.", file=sys.stderr)
@@ -653,11 +681,14 @@ def main():
 
     wysokosc = WYSOKOSC_PANELU if len(stanowiska) > 1 else None
     dziennik = Dziennik(a.dziennik)
+    strzalka = Strzalka(a.strzalka, haslo_kamery(), a.strzalka_kamera) if a.strzalka else None
+    if strzalka and a.strzalka_kamera not in [s.nazwa for s in stanowiska]:
+        print(f"Strzałka stoi przy kamerze {a.strzalka_kamera}, a ta kamera nie działa.", file=sys.stderr)
     aplikacja = None
     if a.aplikacja:
         try:
             aplikacja = Aplikacja(a.port, haslo_kamery(), stanowiska, dziennik, Radar(a.radar),
-                                  lambda: zapisz_zdjecia(stanowiska), {nazwa for nazwa, _ in NAZWY_KOLOROW})
+                                  lambda: zapisz_zdjecia(stanowiska), {nazwa for nazwa, _ in NAZWY_KOLOROW}, strzalka)
         except OSError as blad:
             sys.exit(f"Nie mogę uruchomić aplikacji na porcie {a.port} ({blad}). "
                      "Może program już działa w innym terminalu?")
@@ -683,6 +714,9 @@ def main():
                 if aplikacja and (obraz is not None or s.brak_obrazu != pokazany_brak[nr]):
                     pokazany_brak[nr] = s.brak_obrazu
                     aplikacja.pokaz(nr, s.panel())
+
+            if strzalka:
+                strzalka.aktualizuj(stanowiska, oznaczany, monitoring)
 
             if not a.bez_okna:
                 cv2.imshow(OKNO, np.hstack([s.panel(wysokosc) for s in stanowiska]))

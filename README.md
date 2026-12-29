@@ -46,3 +46,33 @@ Czyta format opisany wyzej, 115200 baud. Jeden port USB moze czytac tylko jeden 
 Kazde pojawienie sie obiektu to jeden wiersz w `dziennik.csv` (data, godzina, kamera, typ, kolor, kat).
 Pomijane sa migniecia krotsze niz 0,5 s. Obiekt, ktory zniknal na ponad 3 s, liczy sie jako nowy.
 Plik zostaje na laptopie, nie trafia na GitHuba.
+
+### Strzalka na dwoch serwach
+Strzalka obraca sie w poziomie i w pionie w strone balonu koloru wybranego w "Oznaczaj balony".
+Kamera stoi nieruchomo w tej samej obudowie, rusza sie tylko strzalka.
+Obudowa do druku 3D: [strzalka_esp32/obudowa](strzalka_esp32/obudowa/README.md).
+
+Podlaczenie dwoch serw MG90S do ESP32:
+
+![Podlaczenie serwa](podlaczenie_serwa.png)
+
+| Kabel serwa | ESP32 |
+|---|---|
+| brazowe z obu serw | GND |
+| czerwone z obu serw | 5V (na niektorych plytkach VIN), nie 3V3 |
+| pomaranczowy z dolnego serwa (poziom) | GPIO18 (napis 18, D18 albo IO18) |
+| pomaranczowy z gornego serwa (pion) | GPIO21 (napis 21, D21 albo IO21) |
+
+Zasilanie: kabel USB i ladowarka co najmniej 2 A. Jesli plytka sie restartuje, gdy serwa ruszaja,
+dodaj kondensator 470 uF miedzy 5V a GND (pasek "minus" do GND) albo mocniejsza ladowarke.
+
+1. Program na plytke: `strzalka_esp32/strzalka_esp32.ino`, plytka "ESP32 Dev Module".
+   Dziala tez na ESP32-S3: plytka "ESP32S3 Dev Module", kabel w wejsciu UART, nie USB.
+2. WiFi: plytka na kablu USB, potem `.venv/bin/python ustaw_wifi.py --strzalka`
+3. Uruchomienie: `.venv/bin/python kamera.py --zrodlo wifi laptop --aplikacja --bez-okna --strzalka wifi --obroc-plytke`
+   `--obroc-plytke` obraca obraz, bo w obudowie kabel kamery idzie od dolu. Bez obudowy, z kablem od gory, pomin to.
+4. W aplikacji: karta "Strzalka" -> "Ustawianie strzalki" -> "Kalibruj z balonem".
+   Strzalka staje w trzech pozycjach (takze wyzej i nizej), a balon trzeba trzymac tam, gdzie pokazuje.
+   Program sam liczy srodek, kierunek i skale obu serw i zapisuje je w `ustawienia_strzalki.json` (tylko na laptopie).
+
+Bez WiFi, na kablu do laptopa: `--strzalka usb`. Gdy strzalka stoi przy laptopie: `--strzalka-kamera laptop`.

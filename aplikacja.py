@@ -76,11 +76,11 @@ class Radar:
 class Aplikacja:
     """Serwer strony. Obrazy dostaje z głównej pętli przez pokaz()."""
 
-    def __init__(self, port, haslo, stanowiska, dziennik, radar, zrob_zdjecia, kolory):
+    def __init__(self, port, haslo, stanowiska, dziennik, radar, zrob_zdjecia, kolory, strzalka=None):
         self.stanowiska, self.dziennik, self.radar = stanowiska, dziennik, radar
         self.zrob_zdjecia = zrob_zdjecia
         self.monitoring = True
-        self.kolory = kolory
+        self.kolory, self.strzalka = kolory, strzalka
         self.oznaczany = None  # kolor balonów z celownikiem na obrazie, wspólny dla wszystkich oglądających
         self.obrazy = [(0, b"")] * len(stanowiska)  # (numer klatki, JPEG) dla każdej kamery
         self.nowa = threading.Condition()
@@ -104,6 +104,7 @@ class Aplikacja:
     def stan(self):
         return {"adres": self.adres, "monitoring": self.monitoring, "oznaczany": self.oznaczany,
                 "kamery": [s.stan() for s in self.stanowiska], "radar": self.radar.stan(),
+                "strzalka": self.strzalka.stan() if self.strzalka else None,
                 "wpisy": self.dziennik.licznik, "alarm": self.dziennik.ostatni_czlowiek}
 
 
@@ -171,6 +172,12 @@ class ObslugaHTTP(BaseHTTPRequestHandler):
             kolor = self.path.rsplit("/", 1)[1]
             self.app.oznaczany = None if kolor == "brak" else kolor
             self._odpowiedz({"oznaczany": self.app.oznaczany})
+        elif self.path.startswith("/strzalka/") and self.app.strzalka:
+            try:
+                self.app.strzalka.polecenie(*self.path.split("/")[2:4])
+                self._odpowiedz({})
+            except ValueError:
+                self.send_error(400)
         elif self.path == "/zdjecie":
             self._odpowiedz({"pliki": self.app.zrob_zdjecia()})
         else:

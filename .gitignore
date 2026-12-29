@@ -6,3 +6,5 @@ kamera_usb/build/
 zdjecia/
 haslo_kamery.txt
 dziennik.csv
+ustawienia_strzalki.json
+strzalka_esp32/build/
